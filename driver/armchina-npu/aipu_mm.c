@@ -4492,23 +4492,68 @@ static const struct vm_operations_struct aipu_wbuf_vm_ops = {
 	.close = aipu_wbuf_vm_close,
 };
 
+/*
+ * The CACHED read-only view (offset | AIPU_WBUF_MMAP_CACHED, PROT_READ): the CPU reads the weights through its caches.
+ *
+ * The NPU is not IO-coherent (with IOMMU_CACHE the two views diverge), so the NPU keeps reading DDR
+ * through its non-cacheable SMMU entries and only the CPU's view changes. That is safe because neither side can make a
+ * line this view would read go stale: the view is read-only (no dirty line can be written back over the weights), and
+ * the NPU never writes a weight buffer. What remains is a line cached BEFORE the process wrote the buffer through its
+ * write-combine view (the allocator's zeroing, or a speculative fill through the linear alias): it is invalidated here,
+ * every chunk through the linear map, before the view exists. A write through the write-combine view after this call is
+ * not seen through the cached one until it is mapped again -- fill the buffer first.
+ */
+static void aipu_wbuf_invalidate(struct aipu_memory_manager *mm, struct aipu_wbuf *w, u64 size)
+{
+	u64 done = 0, p;
+	u32 i;
+
+	for (i = 0; done < size; i++) {
+		u64 len = min_t(u64, AIPU_WCHUNK, size - done);
+
+		if (w->chunks[i])
+			aipu_invalidate_range_nb(page_address(w->chunks[i]), len);
+		else
+			for (p = 0; p < len; p += PAGE_SIZE)
+				aipu_invalidate_range_nb(page_address(w->small[i][p >> PAGE_SHIFT]), PAGE_SIZE);
+		done += len;
+		cond_resched();
+	}
+	mm->cache_ops.flush_barrier();
+}
+
 int aipu_wbuf_mmap(struct aipu_memory_manager *mm, struct vm_area_struct *vma, struct file *filp)
 {
-	u64 off = (u64)vma->vm_pgoff << PAGE_SHIFT, size = vma->vm_end - vma->vm_start, done = 0;
+	u64 off = (u64)vma->vm_pgoff << PAGE_SHIFT, size = vma->vm_end - vma->vm_start, done = 0, rel;
 	struct aipu_wbuf *w;
+	bool cached;
 	int ret = 0;
 	u32 i;
 
-	if (off < AIPU_WBUF_MMAP_BASE || (off - AIPU_WBUF_MMAP_BASE) & ((1ULL << AIPU_WBUF_MMAP_SHIFT) - 1))
+	if (off < AIPU_WBUF_MMAP_BASE)
+		return -EINVAL;
+	rel = off - AIPU_WBUF_MMAP_BASE;
+	cached = rel & AIPU_WBUF_MMAP_CACHED;
+	rel &= ~AIPU_WBUF_MMAP_CACHED;
+	if (rel & ((1ULL << AIPU_WBUF_MMAP_SHIFT) - 1))
 		return -EINVAL;		/* a whole buffer from its start, nothing else */
+	if (cached && (!aipu_invalidate_range_nb || !mm->cache_ops.flush_barrier))
+		return -EOPNOTSUPP;	/* no way to drop the stale lines: no cached view */
+	if (cached && (vma->vm_flags & VM_WRITE))
+		return -EPERM;		/* read-only: a dirty line would be written back over the weights */
 	mutex_lock(&mm->wslot_lock);
-	w = aipu_wbuf_find(mm, (off - AIPU_WBUF_MMAP_BASE) >> AIPU_WBUF_MMAP_SHIFT, filp);
+	w = aipu_wbuf_find(mm, rel >> AIPU_WBUF_MMAP_SHIFT, filp);
 	if (!w || size > (u64)w->nchunks * AIPU_WCHUNK) {
 		mutex_unlock(&mm->wslot_lock);
 		return -EINVAL;
 	}
 	vm_flags_set(vma, VM_IO | VM_DONTEXPAND | VM_DONTDUMP);
-	vma->vm_page_prot = pgprot_dmacoherent(vma->vm_page_prot);	/* Normal-NC, as every buffer of this driver */
+	if (cached) {
+		vm_flags_clear(vma, VM_MAYWRITE);			/* and no mprotect() to writable later */
+		aipu_wbuf_invalidate(mm, w, size);			/* vm_page_prot stays Normal write-back */
+	} else {
+		vma->vm_page_prot = pgprot_dmacoherent(vma->vm_page_prot);	/* Normal-NC, as every buffer of this driver */
+	}
 	for (i = 0; done < size && !ret; i++) {
 		u64 len = min_t(u64, AIPU_WCHUNK, size - done), p;
 

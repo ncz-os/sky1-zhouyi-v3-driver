@@ -250,7 +250,7 @@ struct aipu_asid_iova_info {
 /* Zero-copy weights: host memory in 2 MiB chunks (outside the window) and window slots re-pointed at it. */
 #define AIPU_WCHUNK		SZ_2M
 #define AIPU_WBUF_MMAP_BASE	(1ULL << 40)	/* mmap offsets of weight buffers: base + id << 36 (above every NPU-view address) */
-#define AIPU_WBUF_MMAP_SHIFT	36
+#define AIPU_WBUF_MMAP_SHIFT	36		/* (| AIPU_WBUF_MMAP_CACHED, the uAPI's bit 35: the read-only cached view) */
 
 struct aipu_wbuf {
 	struct list_head node;

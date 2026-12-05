@@ -766,8 +766,11 @@ struct aipu_id_desc {
  * struct aipu_wbuf_req - WBUF_ALLOC: host memory for weights, outside the NPU window until mapped into a slot
  * @bytes:       [in]  size; rounded up to whole 2 MiB chunks
  * @id:          [out] handle for SLOT_MAP / WBUF_FREE
- * @mmap_offset: [out] mmap() offset on this fd (write-combine: CPU writes reach DDR, no cache maintenance)
+ * @mmap_offset: [out] mmap() offset on this fd (write-combine: CPU writes reach DDR, no cache maintenance);
+ *               | AIPU_WBUF_MMAP_CACHED with PROT_READ only: a read-only view through the CPU's caches, of what the
+ *               write-combine view had written when it was mapped (fill the buffer first)
  */
+#define AIPU_WBUF_MMAP_CACHED (1ULL << 35)
 struct aipu_wbuf_req {
 	__u64 bytes;
 	__u64 id;
