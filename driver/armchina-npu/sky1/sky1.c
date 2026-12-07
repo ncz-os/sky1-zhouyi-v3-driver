@@ -536,8 +536,18 @@ static int sky1_npu_probe(struct platform_device *p_dev)
 	 * with it, a sweep across devfreq's whole OPP table moved inference
 	 * time by 0.14 %. A failure here used to fail the whole probe, which
 	 * left no /dev/aipu on those boards.
+	 *
+	 * The one failure passed on is -EPROBE_DEFER: the domain is described
+	 * but its provider has not registered yet, and carrying on would
+	 * leave devfreq off until a rebind. It cannot strand the NPU: genpd
+	 * defers through driver_deferred_probe_check_state(), which returns
+	 * -ETIMEDOUT instead once the deferred-probe timeout (10 s) has run
+	 * out, and that is treated like any other failure. init has already
+	 * undone its own work on every error.
 	 */
 	ret = sky1_npu_devfreq_init(&p_dev->dev, cix_aipu_priv);
+	if (ret == -EPROBE_DEFER)	/* listed in debugfs devices_deferred */
+		goto err_teardown_cores;
 	if (ret)
 		dev_warn(&p_dev->dev,
 			 "devfreq unavailable (%d), continuing without it (no SCMI perf domain?)\n",
