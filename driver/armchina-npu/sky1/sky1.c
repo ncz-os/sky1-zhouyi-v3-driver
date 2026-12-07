@@ -282,7 +282,13 @@ remove_device:
     devm_devfreq_remove_device(dev, cix_aipu_priv->devfreq);
     cix_aipu_priv->devfreq = NULL;
 remove_table:
-    dev_pm_opp_remove_table(dev);
+    /*
+     * The loop's dev_pm_opp_add() OPPs are dynamic; dev_pm_opp_remove_table()
+     * removes static ones only, and max_state = 0 below hides them from
+     * sky1_npu_devfreq_remove() too. Left in place they made every rebind
+     * add duplicates, each keeping an OPP-table reference.
+     */
+    dev_pm_opp_remove_all_dynamic(dev);
     profile->max_state = 0;
 free_table:
     kfree(profile->freq_table);
