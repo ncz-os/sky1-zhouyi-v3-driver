@@ -87,7 +87,12 @@ make COMPASS_DRV_BTENVAR_KPATH=/path/to/linux-headers   # another kernel
 - **devfreq is optional.** devfreq needs an SCMI perf domain, which exists only when the firmware
   describes SCMI (on the Orion O6, BIOS → Device Manager → Platform Configuration → Compliance
   Configuration → *Enable ACPI SCMI*, off by default). Without it the driver logs
-  `devfreq unavailable` and loads anyway; the NPU runs at the firmware's clock.
+  `devfreq unavailable` and loads anyway; the NPU runs at the firmware's clock. A perf domain
+  that is described but not registered yet defers the probe, for at most the kernel's
+  deferred-probe timeout.
+- **sysfs unbind is safe.** The driver's `bind` / `unbind` replace the driver core's: `unbind`
+  refuses with `EBUSY` (and a kernel-log line) while an open `/dev/aipu`, one of its mappings or
+  an exported dma-buf can still reach the driver, instead of freeing the state they use.
 
 ## Userspace interface
 
@@ -96,7 +101,7 @@ plus five ioctls. The package installs it as `/usr/include/misc/armchina_aipu.h`
 
 | Ioctl | Nr | Purpose |
 | --- | --- | --- |
-| `AIPU_IOCTL_WBUF_ALLOC` / `WBUF_FREE` | 30 / 31 | host memory for weights, in 2 MiB units outside the NPU window, `mmap()`ed write-combine |
+| `AIPU_IOCTL_WBUF_ALLOC` / `WBUF_FREE` | 30 / 31 | host memory for weights, in 2 MiB units outside the NPU window, `mmap()`ed write-combine, or read-only through the CPU's caches at the offset `\| AIPU_WBUF_MMAP_CACHED` (fill the buffer first) |
 | `AIPU_IOCTL_SLOT_ALLOC` / `SLOT_FREE` | 32 / 33 | a 2 MiB-aligned, initially unmapped range of ASID 0's window |
 | `AIPU_IOCTL_SLOT_MAP` | 34 | point a slot at a range of a weight buffer with SMMU block mappings, replacing a copy (a 411 MB layer: ~16 µs against ~40 ms) |
 
