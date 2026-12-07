@@ -267,6 +267,8 @@ static int sky1_npu_devfreq_init(struct device *dev, struct cix_aipu_priv *cix_a
     if (IS_ERR(cix_aipu_priv->devfreq)) {
         dev_err(dev, "Failed to add devfreq device");
         ret = PTR_ERR(cix_aipu_priv->devfreq);
+        /* sky1_npu_devfreq_remove() tests it for NULL at every later unbind */
+        cix_aipu_priv->devfreq = NULL;
         goto remove_table;
     }
 
