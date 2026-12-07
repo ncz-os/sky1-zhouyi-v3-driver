@@ -719,6 +719,67 @@ static const struct acpi_device_id aipu_acpi_match[] = {
 
 MODULE_DEVICE_TABLE(acpi, aipu_acpi_match);
 
+/*
+ * sysfs bind / unbind. The driver core's own files unbind under open files
+ * and exported dma-bufs, whose release then dereferenced the freed driver
+ * state: a kernel crash (a NULL dereference in aipu_release ->
+ * aipu_job_manager_cancel_jobs). So the core's files are suppressed and
+ * these take their names, keeping what scripts and people type working:
+ * unbind proceeds as before when nothing uses the NPU and otherwise refuses
+ * with -EBUSY and says why in the kernel log; bind is the core's bind.
+ * rmmod is unaffected -- an open file or an exported dma-buf pins the module.
+ */
+static ssize_t unbind_store(struct device_driver *drv, const char *buf, size_t count)
+{
+	struct device *dev;
+	unsigned int users;
+	int ret;
+
+	dev = bus_find_device_by_name(&platform_bus_type, NULL, buf);
+	if (!dev)
+		return -ENODEV;
+	if (dev->driver != drv) {
+		put_device(dev);
+		return -ENODEV;
+	}
+
+	ret = armchina_aipu_unbind_begin(&users);
+	if (ret) {
+		dev_warn(dev,
+			 "unbind refused: the NPU has %u user%s (open /dev/aipu files, their mappings, exported dma-bufs); unbind when they are gone\n",
+			 users, users == 1 ? "" : "s");
+		put_device(dev);
+		return ret;
+	}
+	device_release_driver(dev);
+	armchina_aipu_unbind_end();
+	put_device(dev);
+
+	return count;
+}
+static DRIVER_ATTR_WO(unbind);
+
+static ssize_t bind_store(struct device_driver *drv, const char *buf, size_t count)
+{
+	struct device *dev;
+	int ret = -ENODEV;
+
+	dev = bus_find_device_by_name(&platform_bus_type, NULL, buf);
+	if (dev && drv->acpi_match_table && acpi_match_device(drv->acpi_match_table, dev))
+		ret = device_driver_attach(drv, dev);	/* -EAGAIN for a deferral */
+	put_device(dev);
+
+	return ret ? ret : count;
+}
+static DRIVER_ATTR_WO(bind);
+
+static struct attribute *aipu_driver_attrs[] = {
+	&driver_attr_bind.attr,
+	&driver_attr_unbind.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(aipu_driver);
+
 static struct platform_driver aipu_platform_driver = {
 	.probe = sky1_npu_probe,
 #if KERNEL_VERSION(6, 11, 0) <= LINUX_VERSION_CODE
@@ -732,7 +793,9 @@ static struct platform_driver aipu_platform_driver = {
 #ifdef CONFIG_PM
 		.pm = &cix_sky1_npu_pm_ops,
 #endif /* CONFIG_PM */
-		.acpi_match_table = ACPI_PTR(aipu_acpi_match)
+		.acpi_match_table = ACPI_PTR(aipu_acpi_match),
+		.suppress_bind_attrs = true,	/* replaced by aipu_driver_groups */
+		.groups = aipu_driver_groups,
 	},
 };
 

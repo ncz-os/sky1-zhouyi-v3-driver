@@ -4,6 +4,7 @@
 #include <linux/module.h>
 #include <linux/version.h>
 #include "aipu_dma_buf.h"
+#include "armchina_aipu_soc.h"
 
 static int aipu_dma_buf_attach(struct dma_buf *dmabuf, struct dma_buf_attachment *attach)
 {
@@ -150,6 +151,9 @@ static void aipu_dma_release(struct dma_buf *dmabuf)
 
 	mutex_destroy(&priv->lock);
 	kfree(priv);
+
+	/* the export's use of the driver (priv->mm) ends here; taken in aipu_alloc_dma_buf() */
+	armchina_aipu_users_put();
 }
 
 static struct dma_buf_ops aipu_dma_buf_ops = {
@@ -245,6 +249,13 @@ int aipu_alloc_dma_buf(struct aipu_memory_manager *mm, struct aipu_dma_buf_reque
 		ret = -EINVAL;
 		goto fail;
 	}
+	/*
+	 * The dma-buf can outlive the fd that asked for it, and its release
+	 * reaches the driver through priv->mm: it is a user until then, so a
+	 * sysfs unbind waits for it (aipu.c). From here every exit, the
+	 * dma_buf_put() below included, ends in aipu_dma_release().
+	 */
+	armchina_aipu_users_get();
 
 	request->fd = dma_buf_fd(dmabuf, exp.flags);
 	if (request->fd < 0) {

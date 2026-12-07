@@ -27,11 +27,81 @@
 
 static struct aipu_priv *aipu;
 
+/*
+ * The driver's users: every open file (a mapping keeps its file open until
+ * munmap) and every exported dma-buf, each of which reaches aipu_priv until
+ * it is released. rmmod cannot unbind under them -- each pins the module
+ * (aipu_fops.owner, the export's owner) -- but a sysfs unbind used to: the
+ * priv is devm memory, freed at unbind, and the next close dereferenced it
+ * (a NULL dereference in aipu_job_manager_cancel_jobs, from aipu_release, at
+ * 0xb8). The SoC layer's unbind attribute (sky1.c) therefore unbinds only
+ * when there are no users, and new opens are refused while it does.
+ */
+static DEFINE_MUTEX(aipu_users_lock);
+static unsigned int aipu_users;
+static bool aipu_unbinding;
+
+void armchina_aipu_users_get(void)
+{
+	mutex_lock(&aipu_users_lock);
+	aipu_users++;
+	mutex_unlock(&aipu_users_lock);
+}
+
+void armchina_aipu_users_put(void)
+{
+	mutex_lock(&aipu_users_lock);
+	if (!WARN_ON(!aipu_users))
+		aipu_users--;
+	mutex_unlock(&aipu_users_lock);
+}
+
+/**
+ * armchina_aipu_unbind_begin() - claim the device for an unbind
+ * @users: set to the number of users when there are any
+ *
+ * Return: 0, with new opens refused until armchina_aipu_unbind_end(); or
+ * -EBUSY while anything can still reach the driver's state.
+ */
+int armchina_aipu_unbind_begin(unsigned int *users)
+{
+	int ret = 0;
+
+	mutex_lock(&aipu_users_lock);
+	*users = aipu_users;
+	if (aipu_users)
+		ret = -EBUSY;
+	else
+		aipu_unbinding = true;
+	mutex_unlock(&aipu_users_lock);
+
+	return ret;
+}
+
+void armchina_aipu_unbind_end(void)
+{
+	mutex_lock(&aipu_users_lock);
+	aipu_unbinding = false;
+	mutex_unlock(&aipu_users_lock);
+}
+
 static int aipu_open(struct inode *inode, struct file *filp)
 {
-#ifdef CONFIG_SKY1
 	int ret;
-#endif
+
+	/*
+	 * Counted before anything touches aipu, under the lock unbind_begin
+	 * takes, so an open either sees the driver whole or fails here. After
+	 * an unbind there is no /dev/aipu to open, but an open already inside
+	 * misc_open() could still arrive: aipu is NULL by then.
+	 */
+	mutex_lock(&aipu_users_lock);
+	if (aipu_unbinding || !aipu) {
+		mutex_unlock(&aipu_users_lock);
+		return -ENODEV;
+	}
+	aipu_users++;
+	mutex_unlock(&aipu_users_lock);
 
 	filp->private_data = aipu;
 
@@ -46,11 +116,20 @@ static int aipu_open(struct inode *inode, struct file *filp)
 	ret = sky1_npu_pm_runtime_get_sync(aipu->dev);
 	if (ret < 0) {
 		pm_runtime_put_noidle(aipu->dev);
+		armchina_aipu_users_put();
 		return ret;
 	}
 #endif
 
-	return aipu_priv_check_status(aipu);
+	/* a failed open gets no release(): undo its reference and its count here */
+	ret = aipu_priv_check_status(aipu);
+	if (ret) {
+#ifdef CONFIG_SKY1
+		sky1_npu_pm_runtime_put(aipu->dev);
+#endif
+		armchina_aipu_users_put();
+	}
+	return ret;
 }
 
 static int aipu_release(struct inode *inode, struct file *filp)
@@ -94,6 +173,9 @@ static int aipu_release(struct inode *inode, struct file *filp)
 #ifdef CONFIG_SKY1
 	sky1_npu_pm_runtime_put(aipu->dev);
 #endif
+
+	/* last: until here this file still uses aipu (see armchina_aipu_users_get()) */
+	armchina_aipu_users_put();
 
 	return 0;
 }
