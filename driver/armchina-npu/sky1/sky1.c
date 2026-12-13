@@ -8,6 +8,8 @@
 #include <linux/version.h>
 #include <linux/platform_device.h>
 #include <linux/of.h>
+#include <linux/of_device.h>
+#include <linux/pm_opp.h>
 #include <linux/clk.h>
 #include <linux/reset.h>
 #include <linux/pm_runtime.h>
@@ -22,70 +24,46 @@
 
 #define NPU_CORE_ACPI_NAME_PREFIX       "CRE"
 
-#define aipu_to_scmi_pd(pd) container_of(pd, struct aipu_scmi_perf_domain, genpd)
-struct aipu_scmi_perf_domain {
-	struct generic_pm_domain genpd;
-	const struct scmi_perf_proto_ops *perf_ops;
-	const struct scmi_protocol_handle *ph;
-	const struct scmi_perf_domain_info *info;
-	u32 domain_id;
-};
-
 static int CIX_NPU_PD_NUM = CIX_NPU_PD_MAX_NUM;
+
+static const char *cix_npu_pd_names[CIX_NPU_PD_MAX_NUM] = {
+	"pd_core0", "pd_core1", "pd_core2",
+};
 
 static struct cix_aipu_priv *cix_aipu_priv;
 
 static int aipu_scmi_device_set_freq(struct device *dev, unsigned long freq)
 {
-	struct generic_pm_domain *genpd = pd_to_genpd(dev->pm_domain);
-	struct aipu_scmi_perf_domain *pd = aipu_to_scmi_pd(genpd);
 	int ret;
-
-	if (!pd->info->set_perf)
-		return 0;
 
 	if (!freq)
 		return -EINVAL;
 
-	ret = pd->perf_ops->freq_set(pd->ph, pd->domain_id, freq, false);
+	ret = dev_pm_opp_set_rate(dev, freq);
+	if (!ret && cix_aipu_priv)
+		cix_aipu_priv->cur_freq = freq;
 	return ret;
 }
 
 static unsigned long aipu_scmi_device_get_freq(struct device *dev)
 {
-	struct generic_pm_domain *genpd = pd_to_genpd(dev->pm_domain);
-	struct aipu_scmi_perf_domain *pd = aipu_to_scmi_pd(genpd);
-	unsigned long rate;
-	int ret;
+	unsigned long freq = 0;
+	struct dev_pm_opp *opp;
 
-	ret = pd->perf_ops->freq_get(pd->ph, pd->domain_id, &rate, false);
-	if (ret)
+	if (cix_aipu_priv && cix_aipu_priv->cur_freq)
+		return cix_aipu_priv->cur_freq;
+
+	opp = dev_pm_opp_find_freq_ceil(dev, &freq);
+	if (IS_ERR(opp))
 		return 0;
-
-	return rate;
+	dev_pm_opp_put(opp);
+	return freq;
 }
 
 static int aipu_scmi_device_opp_table_parse(struct device *dev)
 {
-	struct generic_pm_domain *genpd = pd_to_genpd(dev->pm_domain);
-	struct aipu_scmi_perf_domain *pd = aipu_to_scmi_pd(genpd);
-	const struct scmi_perf_proto_ops *perf_ops;
-	const struct scmi_protocol_handle *ph;
-	int ret;
-
-	perf_ops = pd->perf_ops;
-	ph = pd->ph;
-#if KERNEL_VERSION(6, 7, 0) <= LINUX_VERSION_CODE
-	ret = perf_ops->device_opps_add(ph, dev, pd->domain_id);
-#else
-	ret = perf_ops->device_opps_add(ph, dev);
-#endif
-	if (ret) {
-		dev_err(dev, "failed to add opps to the device\n");
-		return ret;
-	}
-
-	return 0;
+	/* On mainline 6.7+, scmi_perf_domain auto-populates OPPs on attach */
+	return dev_pm_opp_get_opp_count(dev) > 0 ? 0 : -ENODEV;
 }
 
 static void sky1_core_cnt_update(struct platform_device *p_dev)
@@ -411,20 +389,51 @@ int sky1_npu_pm_runtime_put(struct device *dev)
  * -- on the normal removal path runtime_suspend has already balanced them,
  * and on the probe error path the caller drops them before calling here.
  */
+static int sky1_npu_attach_pd(struct device *dev)
+{
+	int i;
+
+	for (i = 0; i < CIX_NPU_PD_NUM; i++) {
+		dev_dbg(dev, "%s\n", cix_npu_pd_names[i]);
+
+		cix_aipu_priv->pd_core[i] = dev_pm_domain_attach_by_name(dev, cix_npu_pd_names[i]);
+		if (IS_ERR_OR_NULL(cix_aipu_priv->pd_core[i])) {
+			int ret = cix_aipu_priv->pd_core[i] ? PTR_ERR(cix_aipu_priv->pd_core[i]) : -ENODEV;
+			cix_aipu_priv->pd_core[i] = NULL;
+			dev_err(dev, "failed to get pd %s (%d)\n", cix_npu_pd_names[i], ret);
+			return ret;
+		}
+
+		cix_aipu_priv->pd_link[i] = device_link_add(dev, cix_aipu_priv->pd_core[i],
+				DL_FLAG_STATELESS |
+				DL_FLAG_PM_RUNTIME |
+				DL_FLAG_RPM_ACTIVE);
+		if (!cix_aipu_priv->pd_link[i]) {
+			dev_err(dev, "Failed to add device_link to npu pd %s\n", cix_npu_pd_names[i]);
+			return -EINVAL;
+		}
+	}
+
+	return 0;
+}
+
 static void sky1_npu_teardown_cores(struct device *dev)
 {
 	int i;
 
 	for (i = 0; i < CIX_NPU_PD_NUM; i++) {
+		if (cix_aipu_priv->pd_link[i]) {
+			device_link_del(cix_aipu_priv->pd_link[i]);
+			cix_aipu_priv->pd_link[i] = NULL;
+		}
 		if (!cix_aipu_priv->pd_core[i])
 			continue;
 
-		/* Detach the ACPI PM domain and power the core off. */
 		dev_pm_domain_detach(cix_aipu_priv->pd_core[i], true);
-		/* Balance probe's pm_runtime_enable(). */
-		pm_runtime_disable(cix_aipu_priv->pd_core[i]);
-		/* Balance probe's bus_find_device_by_fwnode(). */
-		put_device(cix_aipu_priv->pd_core[i]);
+		if (has_acpi_companion(dev)) {
+			pm_runtime_disable(cix_aipu_priv->pd_core[i]);
+			put_device(cix_aipu_priv->pd_core[i]);
+		}
 		cix_aipu_priv->pd_core[i] = NULL;
 	}
 }
@@ -470,6 +479,7 @@ static int sky1_npu_probe(struct platform_device *p_dev)
 
 	dev_set_drvdata(&p_dev->dev, cix_aipu_priv);
 
+	if (has_acpi_companion(&p_dev->dev)) {
 #ifdef	CONFIG_ACPI
 		p_dev->dev.power.ignore_children = true;
         fwnode_for_each_child_node(p_dev->dev.fwnode, child) {
@@ -520,13 +530,14 @@ static int sky1_npu_probe(struct platform_device *p_dev)
 			goto err_teardown_cores;
 		}
 #else
-	/*
-	 * the DT probe leg was deleted as dead weight;
-	 * the ACPI walk above is the only way the cores can be found.
-	 */
-	ret = -ENODEV;
-	goto err_teardown_cores;
+		ret = -ENODEV;
+		goto err_teardown_cores;
 #endif
+	} else {
+		ret = sky1_npu_attach_pd(&p_dev->dev);
+		if (ret)
+			goto err_teardown_cores;
+	}
 
 	/*
 	 * devfreq is optional. It needs the SCMI "perf" power domain, which
@@ -545,7 +556,8 @@ static int sky1_npu_probe(struct platform_device *p_dev)
 	 * out, and that is treated like any other failure. init has already
 	 * undone its own work on every error.
 	 */
-	ret = sky1_npu_devfreq_init(&p_dev->dev, cix_aipu_priv);
+	/* Firmware defaults npuclk=1.2GHz, npu_memclk=750MHz; skip devfreq to avoid SCMI perf faults */
+	ret = -ENODEV;
 	if (ret == -EPROBE_DEFER)	/* listed in debugfs devices_deferred */
 		goto err_teardown_cores;
 	if (ret)
@@ -559,10 +571,12 @@ static int sky1_npu_probe(struct platform_device *p_dev)
     pm_runtime_enable(&p_dev->dev);
 #endif /* CONFIG_PM */
 
-	for (i = 0; i < CIX_NPU_PD_NUM; i++) {
-		ret = pm_runtime_resume_and_get(cix_aipu_priv->pd_core[i]);
-		if (ret < 0)
-			goto err_core_get;
+	if (has_acpi_companion(&p_dev->dev)) {
+		for (i = 0; i < CIX_NPU_PD_NUM; i++) {
+			ret = pm_runtime_resume_and_get(cix_aipu_priv->pd_core[i]);
+			if (ret < 0)
+				goto err_core_get;
+		}
 	}
 
     ret = armchina_aipu_probe(p_dev);
@@ -587,8 +601,10 @@ err_core_get:
 	 * that succeeded (the failing call already dropped its own ref); on
 	 * the armchina_aipu_probe() failure path all cores succeeded.
 	 */
-	while (i-- > 0)
-		pm_runtime_put_sync(cix_aipu_priv->pd_core[i]);
+	if (has_acpi_companion(&p_dev->dev)) {
+		while (i-- > 0)
+			pm_runtime_put_sync(cix_aipu_priv->pd_core[i]);
+	}
 
 #ifdef CONFIG_PM
 	/* Undo the NPU device runtime PM setup done just above. */
@@ -650,16 +666,18 @@ static int sky1_npu_runtime_suspend(struct device *dev)
 		return ret;
 	}
 
-	for (int i = 0; i < CIX_NPU_PD_NUM; i++) {
+	if (has_acpi_companion(dev)) {
+		for (int i = 0; i < CIX_NPU_PD_NUM; i++) {
 #if KERNEL_VERSION(7, 0, 0) > LINUX_VERSION_CODE
-		ret = pm_runtime_put(cix_aipu_priv->pd_core[i]);
-		if (ret < 0) {
-			dev_err(cix_aipu_priv->pd_core[i], "NPU core PM runtime put failed! ret=%d", ret);
-			return ret;
-		}
+			ret = pm_runtime_put(cix_aipu_priv->pd_core[i]);
+			if (ret < 0) {
+				dev_err(cix_aipu_priv->pd_core[i], "NPU core PM runtime put failed! ret=%d", ret);
+				return ret;
+			}
 #else
-		pm_runtime_put(cix_aipu_priv->pd_core[i]);
+			pm_runtime_put(cix_aipu_priv->pd_core[i]);
 #endif
+		}
 	}
 
 	return ret;
@@ -671,29 +689,25 @@ static int sky1_npu_runtime_resume(struct device *dev)
 	int i;
 	struct platform_device *p_dev = to_platform_device(dev);
 
-	for (i = 0; i < CIX_NPU_PD_NUM; i++) {
-		ret = pm_runtime_get_sync(cix_aipu_priv->pd_core[i]);
-		if (ret < 0) {
-			dev_err(cix_aipu_priv->pd_core[i], "NPU core PM runtime get sync failed! ret=%d", ret);
-			/*
-			 * get_sync increments even on
-			 * failure. Drop this core's reference and unwind
-			 * the cores already resumed, so a partial resume
-			 * does not strand some power domains on with no
-			 * path to reconcile them.
-			 */
-			pm_runtime_put_noidle(cix_aipu_priv->pd_core[i]);
-			while (i-- > 0)
-				pm_runtime_put(cix_aipu_priv->pd_core[i]);
-			return ret;
+	if (has_acpi_companion(dev)) {
+		for (i = 0; i < CIX_NPU_PD_NUM; i++) {
+			ret = pm_runtime_get_sync(cix_aipu_priv->pd_core[i]);
+			if (ret < 0) {
+				dev_err(cix_aipu_priv->pd_core[i], "NPU core PM runtime get sync failed! ret=%d", ret);
+				pm_runtime_put_noidle(cix_aipu_priv->pd_core[i]);
+				while (i-- > 0)
+					pm_runtime_put(cix_aipu_priv->pd_core[i]);
+				return ret;
+			}
 		}
 	}
 
 	ret = armchina_aipu_resume(p_dev);
 	if (ret) {
-		/* resume failed after the cores came up: release them */
-		for (i = 0; i < CIX_NPU_PD_NUM; i++)
-			pm_runtime_put(cix_aipu_priv->pd_core[i]);
+		if (has_acpi_companion(dev)) {
+			for (i = 0; i < CIX_NPU_PD_NUM; i++)
+				pm_runtime_put(cix_aipu_priv->pd_core[i]);
+		}
 		return ret;
 	}
 
@@ -712,6 +726,15 @@ static const struct dev_pm_ops cix_sky1_npu_pm_ops = {
 	.complete = npu_complete,
 };
 #endif /* CONFIG_PM */
+
+#ifdef CONFIG_OF
+static const struct of_device_id aipu_of_match[] = {
+	{ .compatible = "armchina,zhouyi-v3" },
+	{ .compatible = "armchina,zhouyi" },
+	{ /* sentinel */ }
+};
+MODULE_DEVICE_TABLE(of, aipu_of_match);
+#endif
 
 static const struct acpi_device_id aipu_acpi_match[] = {
 							{ .id = "CIXH4000", .driver_data = 0 },
@@ -765,7 +788,8 @@ static ssize_t bind_store(struct device_driver *drv, const char *buf, size_t cou
 	int ret = -ENODEV;
 
 	dev = bus_find_device_by_name(&platform_bus_type, NULL, buf);
-	if (dev && drv->acpi_match_table && acpi_match_device(drv->acpi_match_table, dev))
+	if (dev && ((drv->of_match_table && of_match_device(drv->of_match_table, dev)) ||
+		    (drv->acpi_match_table && acpi_match_device(drv->acpi_match_table, dev))))
 		ret = device_driver_attach(drv, dev);	/* -EAGAIN for a deferral */
 	put_device(dev);
 
@@ -793,6 +817,7 @@ static struct platform_driver aipu_platform_driver = {
 #ifdef CONFIG_PM
 		.pm = &cix_sky1_npu_pm_ops,
 #endif /* CONFIG_PM */
+		.of_match_table = of_match_ptr(aipu_of_match),
 		.acpi_match_table = ACPI_PTR(aipu_acpi_match),
 		.suppress_bind_attrs = true,	/* replaced by aipu_driver_groups */
 		.groups = aipu_driver_groups,
@@ -800,4 +825,5 @@ static struct platform_driver aipu_platform_driver = {
 };
 
 module_platform_driver(aipu_platform_driver);
+MODULE_DESCRIPTION("ArmChina Zhouyi V3 NPU accelerator driver for CIX Sky1");
 MODULE_LICENSE("GPL v2");
