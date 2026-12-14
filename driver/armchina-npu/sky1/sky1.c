@@ -9,14 +9,10 @@
 #include <linux/platform_device.h>
 #include <linux/of.h>
 #include <linux/of_device.h>
-#include <linux/pm_opp.h>
 #include <linux/clk.h>
 #include <linux/reset.h>
 #include <linux/pm_runtime.h>
 #include <linux/pm_domain.h>
-#include <linux/devfreq.h>
-#include <linux/devfreq-event.h>
-#include <linux/scmi_protocol.h>
 #include <linux/debugfs.h>
 #include <linux/acpi.h>
 #include "armchina_aipu_soc.h"
@@ -32,40 +28,6 @@ static const char *cix_npu_pd_names[CIX_NPU_PD_MAX_NUM] = {
 
 static struct cix_aipu_priv *cix_aipu_priv;
 
-static int aipu_scmi_device_set_freq(struct device *dev, unsigned long freq)
-{
-	int ret;
-
-	if (!freq)
-		return -EINVAL;
-
-	ret = dev_pm_opp_set_rate(dev, freq);
-	if (!ret && cix_aipu_priv)
-		cix_aipu_priv->cur_freq = freq;
-	return ret;
-}
-
-static unsigned long aipu_scmi_device_get_freq(struct device *dev)
-{
-	unsigned long freq = 0;
-	struct dev_pm_opp *opp;
-
-	if (cix_aipu_priv && cix_aipu_priv->cur_freq)
-		return cix_aipu_priv->cur_freq;
-
-	opp = dev_pm_opp_find_freq_ceil(dev, &freq);
-	if (IS_ERR(opp))
-		return 0;
-	dev_pm_opp_put(opp);
-	return freq;
-}
-
-static int aipu_scmi_device_opp_table_parse(struct device *dev)
-{
-	/* On mainline 6.7+, scmi_perf_domain auto-populates OPPs on attach */
-	return dev_pm_opp_get_opp_count(dev) > 0 ? 0 : -ENODEV;
-}
-
 static void sky1_core_cnt_update(struct platform_device *p_dev)
 {
 	struct aipu_priv *aipu = dev_get_drvdata(&p_dev->dev);
@@ -78,6 +40,7 @@ static void sky1_core_cnt_update(struct platform_device *p_dev)
 	for (idx = 0; idx < aipu->partition_cnt; idx++) {
 		partition = &aipu->partitions[idx];
 		if (CIX_NPU_PD_NUM < partition->clusters[0].core_cnt) {
+			partition->clusters[0].max_en_core_cnt = CIX_NPU_PD_NUM;
 			dev_dbg(&p_dev->dev,
 				 "update partition #%d en_core_cnt: %u -> %d\n",
 				 idx,
@@ -97,254 +60,10 @@ static struct cix_aipu_priv* sky1_priv_init(struct device *dev)
 }
 
 /*
- * remove_debugfs_dir() deleted. It did
- * debugfs_remove_recursive() on the SCMI perf domain's OPP directory, whose
- * dentry the OPP core caches in an opp_table that outlived this module
- * (the duplicate OPP adds in sky1_npu_devfreq_init() leaked references to
- * it; see there). The next probe's
- * opp_debug_create_one() then called debugfs_create_dir() with a freed
- * parent and panicked the kernel -- instruction abort at address 0 in
- * start_dirop. The driver could be loaded only once per boot.
- *
- * It was dormant upstream only because the name was hardcoded to a DT path
- * that never resolved on ACPI; 6.2.0 resolving the real name armed it.
+ * SCMI NPU devfreq is unconditionally disabled on this driver: firmware boots
+ * the NPU at its configured operating clocks (1.2 GHz core, 750 MHz mem on
+ * Sky1) and attaching or writing to the SCMI perf domain can fault firmware.
  */
-
-static int sky1_npu_devfreq_target(struct device *dev, unsigned long *freq, u32 flags)
-{
-    struct dev_pm_opp *opp;
-    unsigned long pre_freq;
-    unsigned long target_freq = *freq;
-    int ret;
-
-    opp = devfreq_recommended_opp(dev, freq, flags);
-    if (IS_ERR(opp)) {
-        dev_err(dev, "Failed to get recommended opp instance\n");
-        ret = PTR_ERR(opp);
-        return ret;
-    }
-    dev_pm_opp_put(opp);
-    pre_freq = aipu_scmi_device_get_freq(cix_aipu_priv->opp_pmdomain);
-    ret = aipu_scmi_device_set_freq(cix_aipu_priv->opp_pmdomain, *freq);
-
-    dev_dbg(dev, "%s: target=%ld, previous=%ld, current=%ld.",
-                    __func__, target_freq, pre_freq, *freq);
-
-    return ret;
-}
-
-static int sky1_npu_devfreq_get_cur_freq(struct device *dev, unsigned long *freq)
-{
-    *freq = aipu_scmi_device_get_freq(cix_aipu_priv->opp_pmdomain);
-    dev_dbg(dev, "%s: %ld", __func__, *freq);
-
-    return 0;
-}
-
-static int sky1_npu_devfreq_get_dev_status(struct device *dev,
-                            struct devfreq_dev_status *stat)
-{
-    dev_dbg(dev, "%s\n", __func__);
-
-    stat->current_frequency = aipu_scmi_device_get_freq(cix_aipu_priv->opp_pmdomain);
-
-    return 0;
-}
-
-static int sky1_npu_devfreq_init(struct device *dev, struct cix_aipu_priv *cix_aipu_priv)
-{
-    struct dev_pm_opp *opp;
-    struct devfreq_dev_profile *profile;
-    unsigned long freq;
-    int opp_count;
-    int i;
-    int ret;
-
-    dev_dbg(dev, "%s\n", __func__);
-
-    profile = &(cix_aipu_priv->devfreq_profile);
-
-	cix_aipu_priv->opp_pmdomain = dev_pm_domain_attach_by_name(dev, "perf");
-
-    /*
-     * No "perf" domain is the normal case on firmware that describes no
-     * SCMI device (the caller reports it). Every exit below leaves
-     * opp_pmdomain and opp_dl NULL, because probe carries on without
-     * devfreq and sky1_npu_devfreq_remove() tests exactly those fields.
-     */
-    if (IS_ERR_OR_NULL(cix_aipu_priv->opp_pmdomain)) {
-        ret = cix_aipu_priv->opp_pmdomain ? PTR_ERR(cix_aipu_priv->opp_pmdomain) : -ENODEV;
-        cix_aipu_priv->opp_pmdomain = NULL;
-        return ret;
-    }
-    cix_aipu_priv->opp_dl = device_link_add(dev, cix_aipu_priv->opp_pmdomain,
-                            DL_FLAG_RPM_ACTIVE |
-                            DL_FLAG_PM_RUNTIME |
-                            DL_FLAG_STATELESS);
-    if (IS_ERR_OR_NULL(cix_aipu_priv->opp_dl)) {
-        ret = -ENODEV;
-        goto detach_opp;
-    }
-
-    /*
-     * Add the domain's OPPs only if attaching did not already. From 6.7 the
-     * SCMI perf genpd's attach_dev (scmi_pd_attach_dev) adds them to this
-     * virtual device and its detach_dev removes them. Adding them a second
-     * time logged one "_opp_is_duplicate" warning per OPP on every probe,
-     * and each rejected duplicate kept the OPP-table reference
-     * dev_pm_opp_add_dynamic() takes, so the table outlived the virtual
-     * device at detach ("debugfs: 'genpd:0:CIXH4000:00' already exists in
-     * 'opp'" on the next attach).
-     */
-    if (dev_pm_opp_get_opp_count(cix_aipu_priv->opp_pmdomain) <= 0) {
-        ret = aipu_scmi_device_opp_table_parse(cix_aipu_priv->opp_pmdomain);
-        if (ret) {
-            dev_err(dev, "Failed to add opps to the device");
-            ret = -ENODEV;
-            goto unlink_opp;
-        }
-        cix_aipu_priv->opp_added = true;
-    }
-    opp_count = dev_pm_opp_get_opp_count(cix_aipu_priv->opp_pmdomain);
-    if (opp_count <= 0) {
-        dev_err(dev, "Failed to get opps count.");
-        ret = -EINVAL;
-        goto unlink_opp;
-    }
-    profile->freq_table = kmalloc_array(opp_count, sizeof(unsigned long), GFP_KERNEL);
-    if (!profile->freq_table) {
-        ret = -ENOMEM;
-        goto unlink_opp;
-    }
-    for (i = 0, freq = 0; i < opp_count; i++, freq++) {
-        opp = dev_pm_opp_find_freq_ceil(cix_aipu_priv->opp_pmdomain, &freq);
-        if (IS_ERR(opp))
-            break;
-        dev_pm_opp_put(opp);
-        profile->freq_table[i] = freq;
-
-        /* Add opps to dev, since register devfreq device as dev */
-        ret = dev_pm_opp_add(dev, freq, 0);
-        if (ret) {
-            dev_err(dev, "Failed to add opp %lu Hz", freq);
-            while (i-- > 0) {
-                dev_pm_opp_remove(dev, profile->freq_table[i]);
-            }
-            ret = -ENODEV;
-            goto free_table;
-        }
-    }
-
-    profile->max_state = i;
-    profile->polling_ms = 50;
-    profile->target = sky1_npu_devfreq_target;
-    profile->get_dev_status = sky1_npu_devfreq_get_dev_status;
-    profile->get_cur_freq = sky1_npu_devfreq_get_cur_freq;
-
-    cix_aipu_priv->devfreq = devm_devfreq_add_device(dev, profile, DEVFREQ_GOV_USERSPACE, NULL);
-    if (IS_ERR(cix_aipu_priv->devfreq)) {
-        dev_err(dev, "Failed to add devfreq device");
-        ret = PTR_ERR(cix_aipu_priv->devfreq);
-        /* sky1_npu_devfreq_remove() tests it for NULL at every later unbind */
-        cix_aipu_priv->devfreq = NULL;
-        goto remove_table;
-    }
-
-    ret = devm_devfreq_register_opp_notifier(dev, cix_aipu_priv->devfreq);
-    if (ret < 0) {
-        dev_err(dev, "Failed to register opp notifier");
-        goto remove_device;
-    }
-
-    return ret;
-
-remove_device:
-    devm_devfreq_remove_device(dev, cix_aipu_priv->devfreq);
-    cix_aipu_priv->devfreq = NULL;
-remove_table:
-    /*
-     * The loop's dev_pm_opp_add() OPPs are dynamic; dev_pm_opp_remove_table()
-     * removes static ones only, and max_state = 0 below hides them from
-     * sky1_npu_devfreq_remove() too. Left in place they made every rebind
-     * add duplicates, each keeping an OPP-table reference.
-     */
-    dev_pm_opp_remove_all_dynamic(dev);
-    profile->max_state = 0;
-free_table:
-    kfree(profile->freq_table);
-    profile->freq_table = NULL;
-unlink_opp:
-    /* the OPPs aipu_scmi_device_opp_table_parse() added, if it ran */
-    if (cix_aipu_priv->opp_added) {
-        dev_pm_opp_remove_all_dynamic(cix_aipu_priv->opp_pmdomain);
-        cix_aipu_priv->opp_added = false;
-    }
-    device_link_del(cix_aipu_priv->opp_dl);
-    cix_aipu_priv->opp_dl = NULL;
-detach_opp:
-    dev_pm_domain_detach(cix_aipu_priv->opp_pmdomain, true);
-    cix_aipu_priv->opp_pmdomain = NULL;
-
-    return ret;
-}
-
-static int sky1_npu_devfreq_remove(struct device *dev, struct cix_aipu_priv *cix_aipu_priv)
-{
-    int i = 0;
-    struct devfreq_dev_profile *profile;
-
-    profile = &(cix_aipu_priv->devfreq_profile);
-
-    if (cix_aipu_priv->devfreq) {
-        devm_devfreq_unregister_opp_notifier(dev, cix_aipu_priv->devfreq);
-        devm_devfreq_remove_device(dev, cix_aipu_priv->devfreq);
-        cix_aipu_priv->devfreq = NULL;
-    }
-
-    /*
-     * freq_table is kmalloc_array (not zeroed) and filled by a
-     * loop that may break early; max_state records how many entries are
-     * valid. The supplier's OPP count the old code re-queried can exceed
-     * that, passing uninitialised heap words to dev_pm_opp_remove.
-     */
-    for (i = 0; i < profile->max_state; i++) {
-        if (profile->freq_table[i]) {
-            dev_pm_opp_remove(dev, profile->freq_table[i]);
-        }
-    }
-
-    dev_pm_opp_remove_table(dev);
-    cix_aipu_priv->devfreq_profile.max_state = 0;
-    kfree(cix_aipu_priv->devfreq_profile.freq_table);
-
-    /*
-     * The perf domain's OPPs: remove them only if sky1_npu_devfreq_init()
-     * added them itself (a kernel whose SCMI perf genpd does not). They are
-     * dynamic OPPs, which dev_pm_opp_remove_table() -- what this called
-     * before -- leaves in place; it removes static ones only. When the
-     * genpd added them, its detach_dev removes them in
-     * dev_pm_domain_detach() below.
-     *
-     * The supplier's debugfs directory is the OPP core's to manage; the
-     * removal that used to follow this freed a dentry the OPP core still
-     * held and panicked the next probe.
-     */
-    if (cix_aipu_priv->opp_added) {
-        dev_pm_opp_remove_all_dynamic(cix_aipu_priv->opp_pmdomain);
-        cix_aipu_priv->opp_added = false;
-    }
-
-    if (cix_aipu_priv->opp_dl) {
-        device_link_del(cix_aipu_priv->opp_dl);
-        cix_aipu_priv->opp_dl = NULL;
-    }
-    if (cix_aipu_priv->opp_pmdomain) {
-        dev_pm_domain_detach(cix_aipu_priv->opp_pmdomain, true);
-        cix_aipu_priv->opp_pmdomain = NULL;
-    }
-
-    return 0;
-}
 
 int sky1_npu_pm_runtime_get_sync(struct device *dev)
 {
@@ -477,8 +196,6 @@ static int sky1_npu_probe(struct platform_device *p_dev)
 	if (IS_ERR(sky1_priv_init(&p_dev->dev)))
 		return -ENOMEM;
 
-	dev_set_drvdata(&p_dev->dev, cix_aipu_priv);
-
 	if (has_acpi_companion(&p_dev->dev)) {
 #ifdef	CONFIG_ACPI
 		p_dev->dev.power.ignore_children = true;
@@ -509,8 +226,18 @@ static int sky1_npu_probe(struct platform_device *p_dev)
 					ret = -ENODEV;
 					goto err_teardown_cores;
 				}
-                pm_runtime_enable(cix_aipu_priv->pd_core[i]);
-				dev_pm_domain_attach(cix_aipu_priv->pd_core[i], true);
+				pm_runtime_enable(cix_aipu_priv->pd_core[i]);
+				ret = dev_pm_domain_attach(cix_aipu_priv->pd_core[i], true);
+				if (ret < 0) {
+					dev_err(&p_dev->dev,
+						"failed to attach PM domain for NPU core %d (%d)\n",
+						i, ret);
+					pm_runtime_disable(cix_aipu_priv->pd_core[i]);
+					put_device(cix_aipu_priv->pd_core[i]);
+					cix_aipu_priv->pd_core[i] = NULL;
+					fwnode_handle_put(child);
+					goto err_teardown_cores;
+				}
 				dev_pm_set_driver_flags(cix_aipu_priv->pd_core[i], DPM_FLAG_NO_DIRECT_COMPLETE);
 				ACPI_COMPANION(cix_aipu_priv->pd_core[i])->power.flags.ignore_parent = true;
 
@@ -540,30 +267,11 @@ static int sky1_npu_probe(struct platform_device *p_dev)
 	}
 
 	/*
-	 * devfreq is optional. It needs the SCMI "perf" power domain, which
-	 * exists only when the firmware describes an SCMI device -- on the
-	 * Orion O6 that is the BIOS option "Enable ACPI SCMI", off by
-	 * default. Without it the NPU runs at the clock the firmware set;
-	 * with it, a sweep across devfreq's whole OPP table moved inference
-	 * time by 0.14 %. A failure here used to fail the whole probe, which
-	 * left no /dev/aipu on those boards.
-	 *
-	 * The one failure passed on is -EPROBE_DEFER: the domain is described
-	 * but its provider has not registered yet, and carrying on would
-	 * leave devfreq off until a rebind. It cannot strand the NPU: genpd
-	 * defers through driver_deferred_probe_check_state(), which returns
-	 * -ETIMEDOUT instead once the deferred-probe timeout (10 s) has run
-	 * out, and that is treated like any other failure. init has already
-	 * undone its own work on every error.
+	 * Unconditional firmware-clock policy: never attach the SCMI perf
+	 * domain or register devfreq on either DT or ACPI.
 	 */
-	/* Firmware defaults npuclk=1.2GHz, npu_memclk=750MHz; skip devfreq to avoid SCMI perf faults */
-	ret = -ENODEV;
-	if (ret == -EPROBE_DEFER)	/* listed in debugfs devices_deferred */
-		goto err_teardown_cores;
-	if (ret)
-		dev_warn(&p_dev->dev,
-			 "devfreq unavailable (%d), continuing without it (no SCMI perf domain?)\n",
-			 ret);
+	dev_info_once(&p_dev->dev,
+		      "using firmware-managed NPU clocks (SCMI devfreq disabled)\n");
 
 #ifdef CONFIG_PM
 	pm_runtime_get_noresume(&p_dev->dev);
@@ -612,8 +320,6 @@ err_core_get:
 	pm_runtime_put_noidle(&p_dev->dev);
 #endif /* CONFIG_PM */
 
-	sky1_npu_devfreq_remove(&p_dev->dev, cix_aipu_priv);
-
 err_teardown_cores:
 	sky1_npu_teardown_cores(&p_dev->dev);
 
@@ -637,8 +343,6 @@ static void sky1_npu_remove(struct platform_device *p_dev)
 	 */
 	if (!cix_aipu_priv)
 		return;
-
-	sky1_npu_devfreq_remove(&p_dev->dev, cix_aipu_priv);
 
 	armchina_aipu_remove(p_dev);
 
@@ -671,7 +375,36 @@ static int sky1_npu_runtime_suspend(struct device *dev)
 #if KERNEL_VERSION(7, 0, 0) > LINUX_VERSION_CODE
 			ret = pm_runtime_put(cix_aipu_priv->pd_core[i]);
 			if (ret < 0) {
-				dev_err(cix_aipu_priv->pd_core[i], "NPU core PM runtime put failed! ret=%d", ret);
+				int j;
+				bool all_restored = true;
+
+				dev_err(cix_aipu_priv->pd_core[i],
+					"NPU core PM runtime put failed! ret=%d\n", ret);
+				/*
+				 * pm_runtime_put() decremented usage_count on
+				 * pd_core[0..i] before returning error; restore
+				 * ALL of those core references before resuming
+				 * MMIO. If any core fails to power back up,
+				 * keep the NPU software state suspended so no
+				 * MMIO touches partially powered hardware.
+				 */
+				for (j = i; j >= 0; j--) {
+					int gret = pm_runtime_resume_and_get(cix_aipu_priv->pd_core[j]);
+
+					if (gret < 0) {
+						dev_err(cix_aipu_priv->pd_core[j],
+							"NPU core PM rollback resume failed! ret=%d\n",
+							gret);
+						all_restored = false;
+					}
+				}
+				if (all_restored) {
+					if (!armchina_aipu_resume(p_dev))
+						sky1_core_cnt_update(p_dev);
+				} else {
+					dev_err(dev,
+						"ACPI suspend rollback incomplete; leaving NPU suspended to avoid partial-power MMIO\n");
+				}
 				return ret;
 			}
 #else

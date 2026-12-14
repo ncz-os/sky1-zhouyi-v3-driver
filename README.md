@@ -67,29 +67,30 @@ make COMPASS_DRV_BTENVAR_KPATH=/path/to/linux-headers   # another kernel
 ## What differs from CIX 6.2.0-1
 
 - **Zhouyi V3 on Sky1 only.** Android, other SoC backends, the V1 / V2 / V3_2 architecture
-  backends, `CONFIG_COMPAT` and unused config knobs are removed. The two crash-dump ioctls
-  return `-EINVAL`.
-- **Hardening.** Probe and teardown unwind correctly; the hard-IRQ path no longer sleeps;
-  ioctls validate their inputs; every caller-supplied address must belong to a buffer the
-  calling fd owns; exported dma-bufs have a proper lifecycle; register accesses the hardware
-  cannot service are refused; the command-pool interrupt mask is restored after runtime resume.
+  backends and unused config knobs are removed. `CONFIG_COMPAT` dispatch is supported for
+  fixed-layout ioctls and pointer-sized legacy queries. The two crash-dump ioctls return `-EINVAL`.
+- **Hardening.** Probe and teardown unwind cleanly; `/dev/aipu` is created with mode `0660`
+  (configure a udev rule such as `KERNEL=="aipu", GROUP="render", MODE="0660"` for non-root group
+  access); `REQ_IO` writes are rejected (`-EPERM`) and global hardware controls (`ABORT_CMD_POOL`,
+  `CONFIG_CLUSTERS`) require `CAP_SYS_ADMIN`; the hard-IRQ path no longer sleeps; ioctls validate
+  their inputs; V3 uses an exclusive unmanaged IOMMU paging domain with domain-wide active-DMA
+  exclusion; exported dma-bufs have a proper lifecycle; the command-pool interrupt mask is restored
+  after runtime resume.
 - **Job completion.** A job whose own completion interrupt was not seen is retired only once
-  the command pool has drained. The vendor rule (retire every earlier job when a later one
-  completes) retired jobs that were still running when groups ran in parallel on several cores.
-- **Job deadline.** A job that neither completes nor faults within `job_deadline_s` is reported
-  to userspace as an exception instead of leaving the caller waiting forever.
+  the command pool has drained (reported as exception rather than fabricated success).
+- **Job deadline & mandatory recovery.** Optional submission deadlines (`job_deadline_s`) trigger
+  hardware quiescence before retirement, while mandatory abort/orphan/coredump recovery and
+  bounded input-fence timeouts remain active even when `job_deadline_s=0`.
 - **Cache maintenance.** The cache ioctls operate on the pages' linear-map alias, the one that
   can hold stale lines; the per-completion whole-fd flush is gone (callers invalidate what
   they read).
-- **Zero-copy weights.** New WBUF / SLOT ioctls (see below).
+- **Zero-copy weights & low-latency wait/fence UAPI.** New WBUF / SLOT ioctls plus combined
+  `WAIT_STATUS`, `SUBMIT_WAIT`, and `SUBMIT_FENCE` (`sync_file` / `dma_fence`) ioctls (see below).
 - **Faster lookups.** Buffer and TCB lookups use rb-trees instead of walking every buffer on
   each submit; IOVA allocation for ASIDs 1–3 is fixed.
-- **devfreq is optional.** devfreq needs an SCMI perf domain, which exists only when the firmware
-  describes SCMI (on the Orion O6, BIOS → Device Manager → Platform Configuration → Compliance
-  Configuration → *Enable ACPI SCMI*, off by default). Without it the driver logs
-  `devfreq unavailable` and loads anyway; the NPU runs at the firmware's clock. A perf domain
-  that is described but not registered yet defers the probe, for at most the kernel's
-  deferred-probe timeout.
+- **Firmware-managed clocks (SCMI devfreq disabled).** NPU SCMI devfreq and performance-domain
+  attachment are unconditionally disabled on both Device Tree and ACPI; the NPU runs at the
+  clocks configured by firmware.
 - **sysfs unbind is safe.** The driver's `bind` / `unbind` replace the driver core's: `unbind`
   refuses with `EBUSY` (and a kernel-log line) while an open `/dev/aipu`, one of its mappings or
   an exported dma-buf can still reach the driver, instead of freeing the state they use.
@@ -97,13 +98,16 @@ make COMPASS_DRV_BTENVAR_KPATH=/path/to/linux-headers   # another kernel
 ## Userspace interface
 
 `driver/armchina-npu/include/armchina_aipu.h` is CIX 6.2.0's header (identical to CIX 6.0.1's)
-plus five ioctls. The package installs it as `/usr/include/misc/armchina_aipu.h`.
+plus eight additive ioctls. The package installs it as `/usr/include/misc/armchina_aipu.h`.
 
 | Ioctl | Nr | Purpose |
 | --- | --- | --- |
 | `AIPU_IOCTL_WBUF_ALLOC` / `WBUF_FREE` | 30 / 31 | host memory for weights, in 2 MiB units outside the NPU window, `mmap()`ed write-combine, or read-only through the CPU's caches at the offset `\| AIPU_WBUF_MMAP_CACHED` (fill the buffer first) |
 | `AIPU_IOCTL_SLOT_ALLOC` / `SLOT_FREE` | 32 / 33 | a 2 MiB-aligned, initially unmapped range of ASID 0's window |
 | `AIPU_IOCTL_SLOT_MAP` | 34 | point a slot at a range of a weight buffer with SMMU block mappings, replacing a copy (a 411 MB layer: ~16 µs against ~40 ms) |
+| `AIPU_IOCTL_WAIT_STATUS` | 35 | wait for and harvest completed job statuses in one ioctl (with optional bounded busy-poll) |
+| `AIPU_IOCTL_SUBMIT_WAIT` | 36 | submit a job and wait for its completion status in one ioctl |
+| `AIPU_IOCTL_SUBMIT_FENCE` | 37 | submit a job with optional `sync_file` `in_fence_fd` dependency and `out_fence_fd` completion fence |
 
 ⚠️ **Userspace built against the 5.11.x header will not work with this driver.** That header
 (the driver on the vendor 6.6 images) has `asid_base[32]` in `struct aipu_cap`, so its
@@ -118,7 +122,8 @@ offsets from the ASID 0 base.
 
 | Parameter | Default | Meaning |
 | --- | --- | --- |
-| `job_deadline_s` | `30` | seconds before an outstanding job is reported as an exception; `0` disables |
+| `job_deadline_s` | `30` | seconds before a running/deferred job triggers recovery (`0` disables optional running/deferred deadlines while mandatory recovery and 30 s fence-wait timeout stay active) |
+| `pool_retain_us` | `0` | opt-in experimental microseconds to retain an idle V3 command pool via hrtimer and reuse via `RETAIN_DISPATCH` (`0` default disables retention and strictly uses stock destroy/create lifecycle; nonzero values require hardware validation) |
 | `wbuf_force_small` | `0` | weight buffers always use 4 KiB pages (tests the fallback) |
 
 ## CI and releases

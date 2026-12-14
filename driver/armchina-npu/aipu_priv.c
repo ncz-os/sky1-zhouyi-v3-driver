@@ -3,7 +3,10 @@
 
 #include <linux/slab.h>
 #include <linux/of_address.h>
+#include <linux/pm_runtime.h>
+#include <linux/version.h>
 #include "aipu_priv.h"
+#include "aipu_common.h"
 #include "config.h"
 #include "v3.h"
 
@@ -12,7 +15,7 @@ static int init_misc_dev(struct aipu_priv *aipu)
 	aipu->misc.minor = MISC_DYNAMIC_MINOR;
 	aipu->misc.name = "aipu";
 	aipu->misc.fops = aipu->aipu_fops;
-	aipu->misc.mode = 0666;
+	aipu->misc.mode = 0660;
 	return misc_register(&aipu->misc);
 }
 
@@ -64,6 +67,8 @@ int init_aipu_priv(struct aipu_priv *aipu, struct platform_device *p_dev,
 	aipu->reg.phys = 0;
 	aipu->reg.size = 0;
 	aipu->ops = NULL;
+	atomic_set(&aipu->hw_powered, 0);
+	INIT_WORK(&aipu->deferred_reclaim_work, armchina_aipu_deferred_reclaim_work);
 
 	/*
 	 * a failed detect used to fall through and be reported as
@@ -125,21 +130,111 @@ finish:
  */
 int deinit_aipu_priv(struct aipu_priv *aipu)
 {
+	bool hw_was_powered = false;
+	bool hw_quiesced = true;
+	bool allow_mmio = false;
+	int rpm_ret = 0;
+	u32 p;
+
 	if (!aipu)
 		return 0;
 
 	/*
-	 * close the front door before tearing anything down:
-	 * /dev/aipu stayed present (and 0666) across the whole teardown, so
-	 * a fresh open() could ioctl into freed caches. is_init clears first
-	 * so the aipu_ioctl gate rejects fds that are already open; the
-	 * partitions (whose destroy frees the IRQ and flushes the workqueue)
-	 * must still go before the job manager the bottom half touches.
+	 * Explicit powered-aware shutdown ordering:
+	 * 1. Block new opens/ioctls/submissions and remove device node.
+	 * 2. Remove and synchronize sysfs attributes BEFORE masking IRQs or
+	 *    unmapping MMIO so no sysfs handler can race teardown.
+	 * 3. Pin runtime-PM active state ONLY if already active (never waking
+	 *    an already-suspended device; waiting via pm_runtime_barrier() if a
+	 *    suspend is in flight) so workers flushed in step 5 cannot drop the
+	 *    last PM ref and power off registers before step 6 finishes.
+	 * 4. Prepare removal: only touch hardware MMIO if powered (skip MMIO
+	 *    completely when already runtime-suspended), quiesce or
+	 *    global-soft-reset active hardware, lock irq_disabled/retain_stopped,
+	 *    mask IRQs with readback, and clear hw_powered.
+	 * 5. Free the IRQ (synchronizing hard IRQs) and flush/destroy its BH WQ,
+	 *    then drain fence, mandatory recovery, deadline, retention (with
+	 *    final timer cancel), orphan, and deferred-reclaim workers.
+	 * 6. Re-verify final hardware IRQ mask ONLY while still pinned powered,
+	 *    then release the temporary runtime-PM active pin without idling.
+	 * 7. If mandatory soft-reset failed to quiesce hardware, isolate DMA
+	 *    FIRST (detach/destroy exclusive IOMMU domain so SMMU aborts any
+	 *    residual DMA; on non-IOMMU fallback mark hw_dma_unquiesced so
+	 *    live DMA buffers are never returned to the allocator) before
+	 *    tearing down partitions, job manager, and MM.
 	 */
 	aipu->is_init = 0;
 	deinit_misc_dev(aipu);
-	aipu->ops->destroy_partitions(aipu);
+
+	aipu_mm_destroy_sysfs_attrs(&aipu->mm);
+	if (aipu->partitions) {
+		for (p = 0; p < aipu->partition_cnt; p++)
+			aipu_common_destroy_attr(aipu->partitions[p].dev,
+						 &aipu->partitions[p].reg_attr);
+	}
+
+	if (aipu->dev) {
+#if KERNEL_VERSION(6, 9, 0) <= LINUX_VERSION_CODE
+		rpm_ret = pm_runtime_get_if_active(aipu->dev);
+#else
+		rpm_ret = pm_runtime_get_if_active(aipu->dev, true);
+#endif
+		if (rpm_ret == 0)
+			pm_runtime_barrier(aipu->dev);
+		allow_mmio = (rpm_ret > 0) || (rpm_ret == -EINVAL);
+	}
+
+	hw_quiesced = aipu_job_manager_prepare_remove(&aipu->job_manager, allow_mmio,
+						      &hw_was_powered);
+
+	if (aipu->irq_obj) {
+		aipu_destroy_irq_object(aipu->irq_obj);
+		aipu->irq_obj = NULL;
+	}
+
+	aipu_job_manager_quiesce_work(&aipu->job_manager);
+
+	if (hw_was_powered && aipu->partitions && aipu->reg.kern) {
+		for (p = 0; p < aipu->partition_cnt; p++) {
+			if (aipu->partitions[p].ops &&
+			    aipu->partitions[p].ops->disable_interrupt)
+				aipu->partitions[p].ops->disable_interrupt(&aipu->partitions[p]);
+		}
+	}
+
+	if (rpm_ret > 0 && aipu->dev)
+		pm_runtime_put_noidle(aipu->dev);
+
+	if (hw_quiesced) {
+		/*
+		 * Hardware is confirmed quiescent and all IRQs/workers have
+		 * stopped: teardown may now release DMA mappings and pages.
+		 */
+		WRITE_ONCE(aipu->mm.hw_quiesced_for_teardown, true);
+	} else {
+		/*
+		 * Mandatory soft-reset failed to confirm hardware quiescence.
+		 * Unconditionally mark hw_dma_unquiesced on BOTH IOMMU and
+		 * non-IOMMU paths so NO backing pages (native buffers, coherent
+		 * regions, weight buffers, DMA-BUF exports, or deferred/quarantined
+		 * blocks) are ever returned to the kernel allocator, regardless
+		 * of host SMMU default-domain policy after detachment.
+		 */
+		WRITE_ONCE(aipu->mm.hw_dma_unquiesced, true);
+		if (aipu->mm.owns_iommu_domain) {
+			dev_err(aipu->dev,
+				"remove: hardware unquiesced after failed soft-reset; unmapping active IOVAs, detaching exclusive IOMMU domain, and retaining all live DMA backing pages\n");
+			aipu_mm_isolate_dma(&aipu->mm);
+		} else {
+			dev_err(aipu->dev,
+				"remove: hardware unquiesced without exclusive IOMMU; retaining all live DMA backing pages\n");
+		}
+	}
+
+	if (aipu->ops && aipu->ops->destroy_partitions)
+		aipu->ops->destroy_partitions(aipu);
 	deinit_aipu_job_manager(&aipu->job_manager);
+	armchina_aipu_drain_deferred_reclaim(aipu, true);
 	aipu_deinit_mm(&aipu->mm);
 
 	return 0;
@@ -228,7 +323,10 @@ int aipu_priv_query_capability(struct aipu_priv *aipu, struct aipu_cap *cap)
 	if (unlikely(!aipu || !cap))
 		return -EINVAL;
 
+	memset(cap, 0, sizeof(*cap));
 	cap->partition_cnt = aipu_priv_get_partition_cnt(aipu);
+	if (!cap->partition_cnt || !aipu->partitions)
+		return -ENODEV;
 	cap->is_homogeneous = 1;
 	cap->asid_cnt = aipu_mm_get_asid_cnt(&aipu->mm);
 
@@ -289,7 +387,7 @@ int aipu_priv_check_status(struct aipu_priv *aipu)
 	 * is_init alone is not "ready": it goes true at the end
 	 * of init_aipu_priv(), but the partitions are published only when
 	 * create_partitions() completes -- and the misc device is registered
-	 * (0666) in between, so an ioctl in that window used to reach
+	 * (0660) in between, so an ioctl in that window used to reach
 	 * partitions[0] == NULL. partitions is the last field the
 	 * probe path publishes; requiring it closes the window at the one
 	 * predicate every entry point already routes through.

@@ -3,6 +3,7 @@
 
 #include <linux/slab.h>
 #include <linux/version.h>
+#include <linux/bitops.h>
 #include <linux/interrupt.h>
 #include <linux/irqreturn.h>
 #include "aipu_irq.h"
@@ -11,9 +12,18 @@
 
 static irqreturn_t aipu_irq_handler_upper_half(int irq, void *dev_id)
 {
-	struct aipu_priv *aipu =(((struct device *)dev_id)->driver_data);
-	struct aipu_partition *partition = aipu->partitions;
+	struct aipu_priv *aipu = ((struct device *)dev_id)->driver_data;
+	struct aipu_partition *partition;
 
+	/*
+	 * Gate MMIO access on an IRQ-visible power/teardown flag: the IRQ line
+	 * is IRQF_SHARED, so another device can trigger this handler while the
+	 * NPU power domain is runtime-suspended or tearing down.
+	 */
+	if (unlikely(!aipu || !atomic_read_acquire(&aipu->hw_powered)))
+		return IRQ_NONE;
+
+	partition = aipu->partitions;
 	if (partition && partition->ops && partition->ops->upper_half)
 		return partition->ops->upper_half(partition);
 
@@ -25,12 +35,31 @@ static void aipu_irq_handler_bottom_half(struct work_struct *work)
 {
 	struct aipu_irq_object *irq_obj = NULL;
 	struct aipu_partition *partition = NULL;
+	struct aipu_priv *aipu = NULL;
+	bool ran_any = false;
+	u32 pid;
 
-	if (work) {
-		irq_obj = container_of(work, struct aipu_irq_object, work);
-		partition = irq_obj->partition;
-		partition->ops->bottom_half(partition);
+	if (!work)
+		return;
+
+	irq_obj = container_of(work, struct aipu_irq_object, work);
+	partition = irq_obj->partition;
+	aipu = partition ? partition->priv : NULL;
+
+	if (aipu && aipu->partitions && aipu->partition_cnt > 0) {
+		for (pid = 0; pid < aipu->partition_cnt && pid < BITS_PER_LONG; pid++) {
+			if (test_and_clear_bit(pid, &irq_obj->pending_part_bmap)) {
+				struct aipu_partition *part = &aipu->partitions[pid];
+
+				if (part->ops && part->ops->bottom_half)
+					part->ops->bottom_half(part);
+				ran_any = true;
+			}
+		}
 	}
+
+	if (!ran_any && partition && partition->ops && partition->ops->bottom_half)
+		partition->ops->bottom_half(partition);
 }
 
 /**
@@ -126,6 +155,26 @@ void aipu_irq_schedulework(struct aipu_irq_object *irq_obj)
 {
 	if (irq_obj && irq_obj->aipu_wq)
 		queue_work(irq_obj->aipu_wq, &irq_obj->work);
+}
+
+void aipu_irq_schedulework_part(struct aipu_irq_object *irq_obj, u32 part_id)
+{
+	if (!irq_obj || !irq_obj->aipu_wq)
+		return;
+
+	if (part_id < BITS_PER_LONG)
+		set_bit(part_id, &irq_obj->pending_part_bmap);
+	queue_work(irq_obj->aipu_wq, &irq_obj->work);
+}
+
+/**
+ * @aipu_irq_synchronize() - wait for any in-flight hard IRQ handler to complete
+ * @irq_obj: interrupt object created in aipu_create_irq_object()
+ */
+void aipu_irq_synchronize(struct aipu_irq_object *irq_obj)
+{
+	if (irq_obj && irq_obj->irqnum)
+		synchronize_irq(irq_obj->irqnum);
 }
 
 /**

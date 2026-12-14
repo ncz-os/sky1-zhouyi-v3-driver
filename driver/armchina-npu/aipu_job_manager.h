@@ -7,35 +7,99 @@
 #include <linux/slab.h>
 #include <linux/list.h>
 #include <linux/spinlock.h>
+#include <linux/rwsem.h>
 #include <linux/wait.h>
 #include <linux/poll.h>
+#include <linux/kref.h>
+#include <linux/dma-fence.h>
+#include <linux/workqueue.h>
 #include <armchina_aipu.h>
 #include "aipu_partition.h"
 #include "aipu_mm.h"
 
+struct aipu_priv;
+struct aipu_job_manager;
+struct aipu_hold_tcb_buf;
+
 #define AIPU_EXEC_ID (0x208ULL)
 enum aipu_state_kern {
 	AIPU_JOB_STATE_IDLE,
+	AIPU_JOB_STATE_FENCE_WAIT,
 	AIPU_JOB_STATE_PENDING,
 	AIPU_JOB_STATE_DEFERRED,
 	AIPU_JOB_STATE_RUNNING,
-	AIPU_JOB_STATE_EXCEP, /* exception */
-	AIPU_JOB_STATE_CORED, /* coredump */
+	AIPU_JOB_STATE_COREDUMPING, /* coredump signal received; hardware still active */
+	AIPU_JOB_STATE_RECOVERING,  /* abort/reset pending; hardware quiescence not yet confirmed */
+	AIPU_JOB_STATE_EXCEP,       /* exception (first terminal state) */
+	AIPU_JOB_STATE_CORED,       /* coredump completed after confirmed quiescence */
 	AIPU_JOB_STATE_SUCCESS
 };
 
+struct aipu_file_ctx {
+	struct aipu_priv *aipu;
+	struct file *filp;
+	struct kref refcount;
+	wait_queue_head_t wait_queue;
+	spinlock_t tcb_lock;
+	struct list_head active_tcb_ranges;
+	struct list_head ready_list;
+	struct list_head deferred_node;
+	atomic_t active_jobs;
+	atomic_t ready_jobs;
+	atomic_t total_jobs;
+	atomic_t ioctl_waiters;
+	atomic_t orphan_jobs;
+	atomic64_t comp_seq;
+	atomic64_t dma_gen;
+	bool orphan_module_pinned;
+	bool orphan_dev_pinned;
+};
+
+static inline struct aipu_file_ctx *aipu_file_ctx_from_filp(struct file *filp)
+{
+	return filp ? (struct aipu_file_ctx *)filp->private_data : NULL;
+}
+
+static inline void aipu_file_ctx_get(struct aipu_file_ctx *fctx)
+{
+	if (fctx)
+		kref_get(&fctx->refcount);
+}
+
+struct aipu_file_ctx *aipu_file_ctx_alloc(struct aipu_priv *aipu, struct file *filp);
+void aipu_file_ctx_put(struct aipu_file_ctx *fctx);
+
 /**
- * struct waitqueue - maintain the waitqueue for a user thread
+ * struct aipu_dma_fence - completion fence for SUBMIT_FENCE jobs
+ * @base:          underlying dma_fence (must remain first for dma_fence_free())
+ * @lock:          per-fence spinlock embedded in the fence object
+ * @signal_node:   scratch list node used to signal outside manager->lock
+ * @signal_err:    error code to record before signaling (0 for success)
+ * @module_pinned: true while holding a THIS_MODULE reference until release
+ */
+struct aipu_dma_fence {
+	struct dma_fence base;
+	spinlock_t lock;
+	struct list_head signal_node;
+	int signal_err;
+	bool module_pinned;
+};
+
+/**
+ * struct aipu_thread_wait_queue - legacy PID-scoped waitqueue for a user thread
  * @uthread_id: user thread owns this waitqueue
- * @filp: file struct pointer
- * @ref_cnt: struct reference count
- * @p_wait: wait queue head for polling
- * @node: list head struct
+ * @filp:       file struct pointer (NULL for PID-scoped queues)
+ * @ref_cnt:    live job count referencing this queue (under wq_lock)
+ * @kref:       lifetime reference count (list, live jobs, in-flight wakeups)
+ * @p_wait:     wait queue head for polling
+ * @node:       list head struct
  */
 struct aipu_thread_wait_queue {
 	int uthread_id;
 	struct file *filp;
 	int ref_cnt;
+	bool dormant;
+	struct kref kref;
 	wait_queue_head_t p_wait;
 	struct list_head node;
 };
@@ -71,6 +135,9 @@ struct job_irq_info {
  * the printing.
  */
 struct aipu_printf_sig {
+	struct aipu_job *job;
+	u64 dma_gen;
+	u32 partition_id;
 	u32 tail_tcbp;
 	u32 sig_flag;
 };
@@ -108,20 +175,52 @@ struct profiler {
  * @prof_head: head of the profiler data list
  */
 struct aipu_job {
+	struct kref kref;
 	int uthread_id;
 	struct file *filp;
+	struct aipu_file_ctx *fctx;
+	struct aipu_thread_wait_queue *twq;
 	struct aipu_job_desc desc;
 	int core_id;
 	wait_queue_head_t *thread_queue;
 	int state;
 	struct list_head node;
 	ktime_t sched_time;
+	ktime_t coredump_time;
 	ktime_t done_time;
 	struct aipu_ext_profiling_data pdata;
 	int wake_up;
 	u64 curr_hold_tcb;
+	struct aipu_hold_tcb_buf *hold_htbuf;
+	struct aipu_iova_buffer *tcb_bufs[3];
+	u32 tcb_buf_cnt;
+	struct aipu_mem_region *tcb_regs[3];
+	u32 tcb_reg_cnt;
+	struct list_head tcb_claim_node;
+	u64 tcb_head_pa;
+	u64 tcb_span_lo;
+	u64 tcb_span_hi;
+	bool tcb_claimed;
 	struct file *prof_filp;
 	struct profiler *prof_head;
+	u64 kseq;
+	u64 comp_order;
+	bool tracked;
+	bool in_ready_list;
+	bool admitted;
+	bool global_admitted;
+	bool private_wait;
+	bool orphaned;
+	bool coredump_signaled;
+	bool in_fence_fired;
+	struct aipu_dma_fence *out_fence;
+	int fence_err;
+	struct dma_fence *in_fence;
+	struct dma_fence_cb in_fence_cb;
+	struct list_head cancel_node;
+	struct work_struct fence_work;
+	struct aipu_job_manager *manager;
+	atomic_t fence_cb_armed;
 };
 
 enum aipu_job_qos {
@@ -142,15 +241,19 @@ struct qos {
 	u64 curr_head;
 	u64 curr_tail;
 	struct aipu_tcb *tail_tcb;
+	struct aipu_hold_tcb_buf *tail_htbuf;
 };
 
 /**
- * struct qos - maintain data in a command pool (v3)
+ * struct command_pool - maintain data in a command pool (v3)
  * @id: command pool ID
  * @qlist: TCB queue in different QoS lists
  * @created: is this command pool created
  * @aborted: is this command pool aborted
  * @debug:   is this command pool for debug dispatch
+ * @retained: is this idle command pool temporarily retained
+ * @retain_gen: generation counter incremented on every dispatch/destroy/retain
+ * @scheduled_retain_gen: generation captured when arming pool_retain_work
  * @last_exec_flag: execution flag of the last job in this command pool
  */
 struct command_pool {
@@ -159,7 +262,20 @@ struct command_pool {
 	bool created;
 	bool aborted;
 	bool debug;
+	bool dbg_do_destroy;
+	bool tec_intr_en;
+	bool retained;
+	u32  recovery_retries;
+	u64  retain_gen;
+	ktime_t retain_expire_at;
 	u32  last_exec_flag;
+};
+
+struct aipu_partition_counts {
+	u32 running;
+	u32 active;
+	u32 unretired_done;
+	u32 coredump_active;
 };
 
 /**
@@ -215,8 +331,8 @@ struct aipu_job_manager {
 	struct aipu_tcb *exit_tcb;
 	atomic_t tick_counter;
 	atomic_t is_suspend;
-	bool dbg_do_destroy;
-	bool tec_intr_en;
+	bool irq_disabled;
+	bool retain_stopped;
 	u16  grid_id;
 	unsigned long *group_id_bmap;
 	u16  group_id_num;
@@ -224,10 +340,29 @@ struct aipu_job_manager {
 	u16  sflag_id_num;
 	u64 exec_id;
 	struct mutex id_lock; /* Protect grid & group IDs */
+	struct mutex tick_lock; /* Serialize tick counter enable/disable */
+	struct aipu_partition_counts *part_counts;
+	u32 pending_cnt;
+	u32 active_jobs;
+	atomic_t global_active_jobs;
+	atomic_t global_total_jobs;
+	u32 hw_active_jobs;
+	u32 coredump_active_jobs;
+	u32 recovering_jobs;
+	u32 orphan_active_jobs;
+	u32 total_unretired_done;
+	atomic_t legacy_wq_cnt;
+	u32 dormant_wq_cnt;
+	struct list_head orphan_done_list;
+	atomic64_t next_kseq;
+	u64 next_comp_order;
 };
 
 int init_aipu_job_manager(struct aipu_job_manager *manager, struct aipu_memory_manager *mm,
 			  void *priv);
+bool aipu_job_manager_prepare_remove(struct aipu_job_manager *manager, bool allow_mmio,
+				     bool *hw_was_powered);
+void aipu_job_manager_quiesce_work(struct aipu_job_manager *manager);
 void deinit_aipu_job_manager(struct aipu_job_manager *manager);
 int aipu_job_manager_set_partitions_info(struct aipu_job_manager *manager, int partition_cnt,
 					 struct aipu_partition *partitions);
@@ -235,10 +370,34 @@ int aipu_job_manager_scheduler(struct aipu_job_manager *manager, struct aipu_job
 			       struct file *filp);
 void aipu_job_manager_irq_upper_half(struct aipu_partition *core, int exception_flag,
 				     struct job_irq_info *info);
+void aipu_job_manager_irq_upper_half_locked(struct aipu_partition *core, int exception_flag,
+					    struct job_irq_info *info, bool clear_signal_ack);
 void aipu_job_manager_irq_bottom_half(struct aipu_partition *core);
 int aipu_job_manager_cancel_jobs(struct aipu_job_manager *manager, struct file *filp);
 int aipu_job_manager_get_job_status(struct aipu_job_manager *manager,
 				    struct aipu_job_status_query *job_status, struct file *filp);
+int aipu_job_manager_get_job_status_user(struct aipu_job_manager *manager,
+					 struct aipu_job_status_query *job_status,
+					 struct aipu_job_status_query __user *uquery,
+					 struct file *filp);
+#ifdef CONFIG_COMPAT
+int aipu_job_manager_get_job_status_compat(struct aipu_job_manager *manager,
+					   struct aipu_job_status_query *job_status,
+					   void __user *uquery32,
+					   struct file *filp);
+#endif
+int aipu_job_manager_wait_status(struct aipu_job_manager *manager,
+				 struct aipu_wait_status *req,
+				 struct aipu_wait_status __user *ureq,
+				 struct file *filp);
+int aipu_job_manager_submit_wait(struct aipu_job_manager *manager,
+				 struct aipu_submit_wait *req,
+				 struct aipu_submit_wait __user *ureq,
+				 struct file *filp);
+int aipu_job_manager_submit_fence(struct aipu_job_manager *manager,
+				  struct aipu_submit_fence *req,
+				  struct aipu_submit_fence __user *ureq,
+				  struct file *filp);
 bool aipu_job_manager_has_end_job(struct aipu_job_manager *manager, struct file *filp,
 				  struct poll_table_struct *wait, int uthread_id);
 int aipu_job_manager_get_hw_status(struct aipu_job_manager *manager, struct aipu_hw_status *hw);

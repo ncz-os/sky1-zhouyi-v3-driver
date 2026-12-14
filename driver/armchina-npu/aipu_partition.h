@@ -50,7 +50,8 @@ struct aipu_priv;
 struct aipu_operations {
 	int (*get_config)(struct aipu_partition *aipu);
 	void (*enable_interrupt)(struct aipu_partition *aipu, bool en_tec_intr);
-	void (*disable_interrupt)(struct aipu_partition *aipu);
+	int (*disable_interrupt)(struct aipu_partition *aipu);
+	int (*clear_stale_irq)(struct aipu_partition *aipu);
 	void (*trigger)(struct aipu_partition *aipu);
 	int (*reserve)(struct aipu_partition *aipu, struct aipu_job_desc *udesc,
 		       int do_trigger, int pool);
@@ -87,6 +88,7 @@ struct aipu_operations {
 struct cluster_info {
 	u32 id;
 	u32 core_cnt;
+	u32 max_en_core_cnt;
 	u32 tec_cnt;
 	u32 gm_bytes;
 	atomic_t en_core_cnt;

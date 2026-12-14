@@ -855,4 +855,90 @@ struct aipu_slot_map {
  */
 #define AIPU_IOCTL_BUF_CACHE_FLUSH _IOW(AIPU_IOCTL_MAGIC, 25, struct aipu_buf_desc)
 
+/*
+ * Wait and fence UAPI extensions.
+ *
+ * All extension wrapper structures below use fixed-width fields with identical
+ * sizes and member offsets on AArch64 and ARM32 EABI (the embedded legacy
+ * struct aipu_job_desc retains its existing 4-byte alignment padding before
+ * @profile_fd and @asid0_base for backwards ABI compatibility). Unknown flag
+ * bits or non-zero reserved fields are rejected with -EINVAL.
+ */
+#define AIPU_WAIT_TIMEOUT_INFINITE      (~0ULL)
+
+#define AIPU_WAIT_FLAG_OF_THIS_THREAD   (1U << 0)
+#define AIPU_WAIT_FLAG_BUSY_POLL        (1U << 1)
+#define AIPU_WAIT_FLAG_VALID_MASK       (AIPU_WAIT_FLAG_OF_THIS_THREAD | \
+					 AIPU_WAIT_FLAG_BUSY_POLL)
+
+/**
+ * struct aipu_wait_status - WAIT_STATUS: wait for and harvest completed jobs
+ * @job_id:          [in]  0 for any completed job on this fd, or a specific job ID
+ * @timeout_ns:      [in]  relative timeout in ns (0 = non-blocking, ~0ULL = infinite)
+ * @statuses:        [in]  user pointer to struct aipu_job_status_desc[max_count]
+ * @max_count:       [in]  maximum entries to write into @statuses (>= 1)
+ * @completed_count: [out] number of completed job records written
+ * @flags:           [in]  combination of AIPU_WAIT_FLAG_*
+ * @reserved:        [in]  must be 0
+ *
+ * On copy-to-user failure (-EFAULT), harvested completions are restored in
+ * order so delivery is retryable.
+ */
+struct aipu_wait_status {
+	__u64 job_id;
+	__u64 timeout_ns;
+	__u64 statuses;
+	__u32 max_count;
+	__u32 completed_count;
+	__u32 flags;
+	__u32 reserved;
+};
+
+/**
+ * struct aipu_submit_wait - SUBMIT_WAIT: submit one job and wait for its completion
+ * @job:        [in]  job descriptor to schedule
+ * @status:     [out] completion status of the submitted job
+ * @timeout_ns: [in]  relative timeout in ns (0 = non-blocking, ~0ULL = infinite)
+ * @flags:      [in]  optional AIPU_WAIT_FLAG_BUSY_POLL
+ * @reserved:   [in]  must be 0
+ *
+ * Once the job is committed, signal interruption returns -EINTR (never
+ * -ERESTARTSYS, so SA_RESTART will not double-submit) and preserves the job
+ * for subsequent WAIT_STATUS or QUERY_STATUS harvesting.
+ */
+struct aipu_submit_wait {
+	struct aipu_job_desc job;
+	struct aipu_job_status_desc status;
+	__u64 timeout_ns;
+	__u32 flags;
+	__u32 reserved;
+};
+
+#define AIPU_SUBMIT_FENCE_FLAG_NO_OUT_FENCE (1U << 0)
+#define AIPU_SUBMIT_FENCE_FLAG_VALID_MASK   (AIPU_SUBMIT_FENCE_FLAG_NO_OUT_FENCE)
+
+/**
+ * struct aipu_submit_fence - SUBMIT_FENCE: submit one job with optional sync_file fences
+ * @job:          [in]  job descriptor to schedule
+ * @in_fence_fd:  [in]  input sync_file fd to wait on before dispatch, or < 0 for none
+ * @out_fence_fd: [out] newly created completion sync_file fd, or -1 when NO_OUT_FENCE is set
+ * @flags:        [in]  combination of AIPU_SUBMIT_FENCE_FLAG_*
+ * @reserved:     [in]  must be 0
+ *
+ * @out_fence_fd is valid ONLY when the ioctl returns 0. On any negative error
+ * return, no file descriptor is installed in the calling process and callers
+ * must ignore @out_fence_fd (the kernel attempts to reset it to -1 on failure).
+ */
+struct aipu_submit_fence {
+	struct aipu_job_desc job;
+	__s32 in_fence_fd;
+	__s32 out_fence_fd;
+	__u32 flags;
+	__u32 reserved;
+};
+
+#define AIPU_IOCTL_WAIT_STATUS  _IOWR(AIPU_IOCTL_MAGIC, 35, struct aipu_wait_status)
+#define AIPU_IOCTL_SUBMIT_WAIT  _IOWR(AIPU_IOCTL_MAGIC, 36, struct aipu_submit_wait)
+#define AIPU_IOCTL_SUBMIT_FENCE _IOWR(AIPU_IOCTL_MAGIC, 37, struct aipu_submit_fence)
+
 #endif /* __UAPI_MISC_ARMCHINA_AIPU_H__ */

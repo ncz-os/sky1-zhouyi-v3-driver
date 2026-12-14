@@ -3,6 +3,7 @@
 
 #include <linux/irqreturn.h>
 #include <linux/bitops.h>
+#include <linux/capability.h>
 #include <linux/mutex.h>
 #include <linux/delay.h>
 #include "aipu_priv.h"
@@ -20,34 +21,44 @@ static void zhouyi_v3_set_partition(struct aipu_partition *partition, u32 cluste
 		     ENABLE_CLUSTER(partition->id, GET_NUMS(val)));
 }
 
-static void zhouyi_v3_enable_core_cnt(struct aipu_partition *partition, u32 cluster_id,
+static void zhouyi_v3_enable_core_cnt(struct aipu_partition *partition, u32 cluster_idx,
 				      u32 en_core_cnt)
 {
+	u32 hw_id = 0;
 	u32 val = 0;
 	u32 nums = 0;
 	u32 config = 0;
 	u32 status = 0;
 
-	aipu_read32(partition->reg, CLUSTER_CONFIG_REG(cluster_id), &val);
+	if (!partition || cluster_idx >= partition->cluster_cnt ||
+	    cluster_idx >= ARRAY_SIZE(partition->clusters))
+		return;
+
+	hw_id = partition->clusters[cluster_idx].id;
+	aipu_read32(partition->reg, CLUSTER_CONFIG_REG(hw_id), &val);
 	nums = GET_NUMS(val);
 	config = CONFIG_CLUSTER(partition->id, en_core_cnt, GET_AIFF_NUM(nums),
 				GET_TEC_NUM(nums));
 
-	aipu_write32(partition->reg, CLUSTER_CONTROL_REG(cluster_id), config);
+	aipu_write32(partition->reg, CLUSTER_CONTROL_REG(hw_id), config);
 
 	aipu_read32(partition->reg, TSM_STATUS_REG, &status);
 	if (!en_core_cnt && IS_CMD_FAIL(status))
 		aipu_write32(partition->reg, TSM_STATUS_REG, CLEAR_CMD_FAIL(status));
 
-	atomic_set(&partition->clusters[cluster_id].en_core_cnt, en_core_cnt);
-	dev_info(partition->dev, "configure cluster #%u done: en_core_cnt %u (0x%x)\n",
-		 cluster_id, en_core_cnt, config);
+	atomic_set(&partition->clusters[cluster_idx].en_core_cnt, en_core_cnt);
+	dev_info(partition->dev, "configure cluster #%u (hw #%u) done: en_core_cnt %u (0x%x)\n",
+		 cluster_idx, hw_id, en_core_cnt, config);
 }
 
 static void zhouyi_v3_enable_interrupt(struct aipu_partition *partition, bool en_tec_intr)
 {
 	u32 cmd_pool_id = partition->id;
 	u32 flag = EN_CORE_INTR | EN_CLUSTER_INTR | EN_ALL_TYPE_INTRS_V3;
+
+	if (unlikely(!partition || !partition->priv ||
+		     partition->priv->job_manager.irq_disabled))
+		return;
 
 	if (en_tec_intr)
 		flag |= EN_TEC_INTR;
@@ -65,11 +76,93 @@ static void zhouyi_v3_config_partition_cmd_pool(struct aipu_partition *partition
 	aipu_write32(partition->reg, CMD_POOL_SECURE_REG_REG(cmd_pool_id), SET_NONSECURE_MODE);
 }
 
-static void zhouyi_v3_disable_interrupt(struct aipu_partition *partition)
+static int zhouyi_v3_disable_interrupt(struct aipu_partition *partition)
 {
 	u32 cmd_pool_id = partition->id;
+	u32 readback = ~0U;
+	int ret;
 
-	aipu_write32(partition->reg, CMD_POOL_INTR_CTRL_REG(cmd_pool_id), DISABLE_ALL_INTRS);
+	ret = aipu_write32(partition->reg, CMD_POOL_INTR_CTRL_REG(cmd_pool_id),
+			   DISABLE_ALL_INTRS);
+	if (ret)
+		return ret;
+
+	/* Posted-write readback verifies hardware latched the disabled mask. */
+	ret = aipu_read32(partition->reg, CMD_POOL_INTR_CTRL_REG(cmd_pool_id), &readback);
+	if (ret)
+		return ret;
+	if (readback != DISABLE_ALL_INTRS) {
+		dev_err(partition->dev,
+			"cmd pool #%u interrupt mask readback mismatch (0x%x != 0x%x)\n",
+			cmd_pool_id, readback, DISABLE_ALL_INTRS);
+		return -EIO;
+	}
+	return 0;
+}
+
+#define V3_STALE_IRQ_MASK \
+	(CLEAR_CMD_POOL_DONE | CLEAR_CMD_POOL_EXCEPTION | \
+	 CLEAR_CMD_POOL_FAULT | CLEAR_CMD_POOL_ERROR | CLEAR_CMD_POOL_SIGNAL)
+
+static int zhouyi_v3_clear_stale_irq(struct aipu_partition *partition)
+{
+	u32 status = 0;
+	int ret;
+
+	if (!partition || !partition->reg || !partition->reg->kern)
+		return -EINVAL;
+
+	ret = aipu_read32(partition->reg, CMD_POOL_INTR_STATUS_REG(partition->id), &status);
+	if (ret)
+		return ret;
+	if (!(status & V3_STALE_IRQ_MASK) && !IS_IRQ_TO_HANDLE(status))
+		return 0;
+
+	if (IS_FAULT_IRQ(status)) {
+		ret = aipu_write32(partition->reg, CMD_POOL_STATUS_REG(partition->id),
+				   CLEAR_CMD_POOL_FAULT);
+		if (ret)
+			return ret;
+		ret = aipu_write32(partition->reg, CMD_POOL_STATUS_REG(partition->id),
+				   CLEAR_CMD_POOL_DONE);
+		if (ret)
+			return ret;
+	} else if (IS_DONE_IRQ(status)) {
+		ret = aipu_write32(partition->reg, CMD_POOL_STATUS_REG(partition->id),
+				   CLEAR_CMD_POOL_DONE);
+		if (ret)
+			return ret;
+	}
+	if (IS_ERROR_IRQ(status)) {
+		ret = aipu_write32(partition->reg, CMD_POOL_STATUS_REG(partition->id),
+				   CLEAR_CMD_POOL_ERROR);
+		if (ret)
+			return ret;
+	}
+	if (IS_EXCEPTION_IRQ(status)) {
+		ret = aipu_write32(partition->reg, CMD_POOL_STATUS_REG(partition->id),
+				   CLEAR_CMD_POOL_EXCEPTION);
+		if (ret)
+			return ret;
+	}
+	if (IS_SIGNAL_IRQ(status)) {
+		ret = aipu_write32(partition->reg, CMD_POOL_STATUS_REG(partition->id),
+				   CLEAR_CMD_POOL_SIGNAL);
+		if (ret)
+			return ret;
+	}
+
+	/* Readback MUST verify targeted stale completion/fault/signal bits cleared. */
+	ret = aipu_read32(partition->reg, CMD_POOL_INTR_STATUS_REG(partition->id), &status);
+	if (ret)
+		return ret;
+	if (status & V3_STALE_IRQ_MASK) {
+		dev_err_ratelimited(partition->dev,
+				    "cmd pool #%u stale IRQ status failed to clear (0x%x)\n",
+				    partition->id, status);
+		return -EIO;
+	}
+	return 0;
 }
 
 static void zhouyi_v3_trigger(struct aipu_partition *partition)
@@ -179,8 +272,9 @@ static int zhouyi_v3_destroy_command_pool(struct aipu_partition *partition, int 
 		}
 	}
 
-	/* disable tec interrupts by default */
-	zhouyi_v3_enable_interrupt(partition, false);
+	/* disable tec interrupts by default unless interrupts are locked masked for suspend/remove */
+	if (partition->priv && !partition->priv->job_manager.irq_disabled)
+		zhouyi_v3_enable_interrupt(partition, false);
 	dev_dbg(partition->dev, "command pool #%d was destroyed\n", partition->id);
 	return 0;
 }
@@ -191,38 +285,65 @@ static int zhouyi_v3_reserve(struct aipu_partition *partition, struct aipu_job_d
 	int ret = 0;
 	u32 status = 0;
 	u32 intr_ctrl = 0;
+	bool need_head_addr = false;
+	struct aipu_job_manager *manager;
 
-	if (unlikely(!partition || !udesc))
+	if (unlikely(!partition || !partition->priv || !udesc))
 		return -EINVAL;
 
+	manager = &partition->priv->job_manager;
+	if (unlikely(manager->irq_disabled))
+		return -ENODEV;
+
 	/*
-	 * Tripwire: runtime resume restores this mask and
-	 * disable_interrupt has no callers, so zero here means something
-	 * not yet identified cleared it (power-down is not proven to be
-	 * the only cause). Repair, but loudly, so it shows in dmesg.
+	 * Tripwire: runtime resume restores this mask, so zero here during
+	 * active dispatch means something cleared it; repair loudly while
+	 * preserving this partition's intended TEC interrupt state.
 	 */
 	aipu_read32(partition->reg, CMD_POOL_INTR_CTRL_REG(partition->id), &intr_ctrl);
 	if (unlikely(!intr_ctrl)) {
+		bool tec_en = (manager->pools && partition->id < (u32)manager->partition_cnt) ?
+			      manager->pools[partition->id].tec_intr_en : false;
+
 		dev_err(partition->dev,
 			"cmd pool #%d intr mask found cleared at dispatch: re-arming\n",
 			partition->id);
-		zhouyi_v3_enable_interrupt(partition, false);
+		zhouyi_v3_enable_interrupt(partition, tec_en);
 	}
 
-	ret = zhouyi_v3_create_command_pool(partition);
-	if (ret)
-		return ret;
-
-	aipu_read32(partition->reg, CMD_POOL_STATUS_REG(partition->id), &status);
-	if (IS_CMD_POOL_IDLE(status)) {
-		dev_err(partition->dev, "create command pool #%d failed (pool idle)\n",
-			partition->id);
-		return -EFAULT;
-	}
-
-	if (trigger_type == ZHOUYI_TRIGGER_TYPE_CREATE          ||
-	    trigger_type == ZHOUYI_TRIGGER_TYPE_UPDATE_DISPATCH ||
+	/*
+	 * Separate hardware paths for new vs already-created/retained pools:
+	 * - CREATE / DEBUG_DISPATCH create a fresh command pool and verify
+	 *   hardware transitioned out of IDLE.
+	 * - RETAIN_DISPATCH / UPDATE_DISPATCH reuse an existing created pool
+	 *   directly with a fresh head TCB address (never invoking CREATE or
+	 *   destroy-create on a live/retained pool).
+	 * - DISPATCH chains onto an active pool via prev->next, reloading head
+	 *   only if hardware already drained to IDLE.
+	 */
+	if (trigger_type == ZHOUYI_TRIGGER_TYPE_CREATE ||
 	    trigger_type == ZHOUYI_TRIGGER_TYPE_DEBUG_DISPATCH) {
+		ret = zhouyi_v3_create_command_pool(partition);
+		if (ret)
+			return ret;
+
+		aipu_read32(partition->reg, CMD_POOL_STATUS_REG(partition->id), &status);
+		if (IS_CMD_POOL_IDLE(status)) {
+			dev_err(partition->dev, "create command pool #%d failed (pool idle)\n",
+				partition->id);
+			return -EFAULT;
+		}
+		need_head_addr = true;
+	} else if (trigger_type == ZHOUYI_TRIGGER_TYPE_RETAIN_DISPATCH ||
+		   trigger_type == ZHOUYI_TRIGGER_TYPE_UPDATE_DISPATCH) {
+		need_head_addr = true;
+	} else {
+		aipu_read32(partition->reg, CMD_POOL_STATUS_REG(partition->id), &status);
+		if (IS_CMD_POOL_IDLE(status))
+			need_head_addr = true;
+	}
+
+	if (need_head_addr) {
 		aipu_write32(partition->reg, TSM_CMD_SCHD_ADDR_HIGH_REG, udesc->head_tcb_pa >> 32);
 		aipu_write32(partition->reg, TSM_CMD_SCHD_ADDR_LOW_REG, (u32)udesc->head_tcb_pa);
 	}
@@ -247,6 +368,7 @@ static int zhouyi_v3_reserve(struct aipu_partition *partition, struct aipu_job_d
 
 	aipu_read32(partition->reg, TSM_STATUS_REG, &status);
 	if (IS_CMD_FAIL(status)) {
+		aipu_write32(partition->reg, TSM_STATUS_REG, CLEAR_CMD_FAIL(status));
 		dev_err(partition->dev, "dispatch command failed: job tail 0x%llx\n",
 			udesc->tail_tcb_pa);
 		return -EFAULT;
@@ -320,6 +442,32 @@ static void zhouyi_v3_print_hw_id_info(struct aipu_partition *partition)
 	dev_info(aipu->dev, "##########################################");
 }
 
+static bool zhouyi_v3_is_safe_ro_reg(u32 offset)
+{
+	u32 i;
+
+	switch (offset) {
+	case TSM_BUILD_INFO_REG:
+	case TSM_STATUS_REG:
+	case TSM_REVISION_REG:
+	case TICK_COUNTER_LOW_REG:
+	case TICK_COUNTER_HIGH_REG:
+		return true;
+	default:
+		break;
+	}
+
+	for (i = 0; i < MAX_CLUSTER_NUM; i++) {
+		if (offset == CLUSTER_CONFIG_REG(i))
+			return true;
+	}
+	for (i = 0; i < 8; i++) {
+		if (offset == CMD_POOL_STATUS_REG(i))
+			return true;
+	}
+	return false;
+}
+
 static int zhouyi_v3_io_rw(struct aipu_partition *partition, struct aipu_io_req *io_req)
 {
 	if (unlikely(!io_req))
@@ -331,28 +479,36 @@ static int zhouyi_v3_io_rw(struct aipu_partition *partition, struct aipu_io_req 
 	/*
 	 * the registers are word-sized: an odd offset reaches
 	 * readl/writel on a Device-nGnRE mapping as an unaligned access --
-	 * a synchronous external abort on arm64, from a 0666 node.
-	 * The sysfs store path always had this check; the ioctl did not.
+	 * a synchronous external abort on arm64.
 	 */
 	if (io_req->offset & 0x3)
 		return -EINVAL;
 
-	/*
-	 * Only the host register window exists on this part. The vendor's
-	 * zhouyi_v3_io_rw ignores reg_type, so a caller asking for the debug
-	 * window (AIPU_DBG_REG) silently got a host-register access at the same
-	 * offset -- a debug-register write became a live host-register write,
-	 * from a 0666 node, with no diagnostic. Refuse it instead: -EINVAL tells
-	 * the caller that no debug window exists.
-	 *
-	 * A caller that zeroes its request asks for AIPU_HOST_REG (0) and is
-	 * served; the vendor UMD sets reg_type on every REQ_IO. An in-kernel
-	 * builder of a struct aipu_io_req must name every field, as
-	 * aipu_common_ext_register_sysfs_store() does. partition_id is bounded
-	 * against partition_cnt in aipu_priv_io_rw().
-	 */
 	if (io_req->reg_type != AIPU_HOST_REG)
 		return -EINVAL;
+
+	/*
+	 * Direct host-register writes bypass command-pool, interrupt, reset,
+	 * and hardware-state invariants and are forbidden through REQ_IO.
+	 */
+	if (io_req->rw == AIPU_IO_WRITE)
+		return -EPERM;
+
+	if (io_req->rw != AIPU_IO_READ)
+		return -EINVAL;
+
+	/*
+	 * Unprivileged callers may read only the narrow allowlist of
+	 * side-effect-free identification/status registers. Additional host
+	 * register reads (below the page-selected debug window) require
+	 * CAP_SYS_ADMIN.
+	 */
+	if (!zhouyi_v3_is_safe_ro_reg(io_req->offset)) {
+		if (!capable(CAP_SYS_ADMIN))
+			return -EPERM;
+		if (io_req->offset >= DEBUG_PAGE_SELECTION_REG)
+			return -EINVAL;
+	}
 
 	return zhouyi_io_rw(partition->reg, io_req);
 }
@@ -371,47 +527,88 @@ static void zhouyi_v3_initialize(struct aipu_partition *partition)
 {
 	int iter = 0;
 
-	for (iter = 0; iter < partition->cluster_cnt; iter++)
-		zhouyi_v3_set_partition(partition, partition->clusters[iter].id);
+	for (iter = 0; iter < partition->cluster_cnt; iter++) {
+		u32 en = (u32)atomic_read(&partition->clusters[iter].en_core_cnt);
+		u32 cap = partition->clusters[iter].max_en_core_cnt ?
+			  partition->clusters[iter].max_en_core_cnt :
+			  partition->clusters[iter].core_cnt;
+
+		if (en && en <= cap)
+			zhouyi_v3_enable_core_cnt(partition, iter, en);
+		else if (cap && cap < partition->clusters[iter].core_cnt)
+			zhouyi_v3_enable_core_cnt(partition, iter, cap);
+		else
+			zhouyi_v3_set_partition(partition, partition->clusters[iter].id);
+	}
 
 	zhouyi_v3_config_partition_cmd_pool(partition);
 	zhouyi_v3_enable_interrupt(partition, false);
-	zhouyi_v3_disable_tick_counter(partition);
+	if (partition->priv && atomic_read(&partition->priv->job_manager.tick_counter) > 0)
+		zhouyi_v3_enable_tick_counter(partition);
+	else
+		zhouyi_v3_disable_tick_counter(partition);
 }
 
 static irqreturn_t partition_upper_half(struct aipu_partition *partition)
 {
 	struct aipu_priv *aipu = partition->priv;
+	struct aipu_job_manager *manager = &aipu->job_manager;
 	struct job_irq_info info;
 	u32 status = 0;
+	u32 intr_type = 0;
 	u32 tag_id = 0;
 	u32 val = 0;
 	u32 tick_hi = 0;
+	u32 tick_hi2 = 0;
 	u32 tick_lo = 0;
 	u16 sig_num = 0;
+	bool is_signal = false;
 
 	/*
-	 * this used to ignore its argument and rescan every
-	 * partition itself (N² scans per interrupt, and the loop left
-	 * `partition` pointing at the last entry when nothing matched);
-	 * the caller owns the loop now. On a shared line, "nothing
-	 * to handle" must be IRQ_NONE, not IRQ_HANDLED, or the kernel can
-	 * neither route the interrupt to its real owner nor detect a
-	 * screaming line.
+	 * Serialize hardware IRQ status capture, hardware ACK, and manager job
+	 * matching under manager->lock so deadline/recovery drain or a newly
+	 * submitted job reusing the same TCB address can never interleave with
+	 * an already-sampled completion interrupt.
 	 */
-	aipu_read32(&aipu->reg, CMD_POOL_INTR_STATUS_REG(partition->id), &status);
-	if (!IS_IRQ_TO_HANDLE(status))
+	spin_lock(&manager->lock);
+	if (unlikely(manager->irq_disabled || atomic_read(&manager->is_suspend) ||
+		     !atomic_read(&aipu->hw_powered))) {
+		spin_unlock(&manager->lock);
 		return IRQ_NONE;
+	}
 
-	aipu_read32(&aipu->reg, CMD_POOL_IRQ_SIG_REG(partition->id), &val);
-	sig_num = GET_IRQ_SIGNAL_NUM(val);
+	aipu_read32(&aipu->reg, CMD_POOL_INTR_STATUS_REG(partition->id), &status);
+	if (!IS_IRQ_TO_HANDLE(status)) {
+		spin_unlock(&manager->lock);
+		return IRQ_NONE;
+	}
+
+	/* Preserve full decoded interrupt causes independently of hardware ACK writes. */
+	intr_type = GET_INTR_TYPE(status);
+	is_signal = IS_SIGNAL_IRQ(status);
+
+	memset(&info, 0, sizeof(info));
+	if (unlikely(is_signal)) {
+		aipu_read32(&aipu->reg, CMD_POOL_IRQ_SIG_REG(partition->id), &val);
+		sig_num = GET_IRQ_SIGNAL_NUM(val);
+	}
 	aipu_read32(&aipu->reg, CMD_POOL_INTR_TCB_PTR_REG(partition->id), &val);
 	info.tail_tcbp = val;
 	aipu_read32(&aipu->reg, CMD_POOL_IRQ_SIGNAL_FLAG_REG(partition->id), &val);
 	info.sig_flag = val;
-	aipu_read32(&aipu->reg, TICK_COUNTER_HIGH_REG, &tick_hi);
-	aipu_read32(&aipu->reg, TICK_COUNTER_LOW_REG, &tick_lo);
-	info.tick_counter = ((u64)tick_hi << 32) + tick_lo;
+	if (unlikely(atomic_read(&manager->tick_counter) > 0)) {
+		int tries = 0;
+
+		do {
+			aipu_read32(&aipu->reg, TICK_COUNTER_HIGH_REG, &tick_hi);
+			aipu_read32(&aipu->reg, TICK_COUNTER_LOW_REG, &tick_lo);
+			aipu_read32(&aipu->reg, TICK_COUNTER_HIGH_REG, &tick_hi2);
+		} while (tick_hi != tick_hi2 && ++tries < 4);
+		if (likely(tick_hi == tick_hi2))
+			info.tick_counter = ((u64)tick_hi << 32) | tick_lo;
+		else
+			info.tick_counter = 0;
+	}
 	info.cluster_id = GET_INTR_CLUSTER_ID(status);
 	info.core_id = GET_INTR_CORE_ID(status);
 	info.tec_id = GET_INTR_TEC_ID(status);
@@ -430,26 +627,27 @@ static irqreturn_t partition_upper_half(struct aipu_partition *partition)
 			     CLEAR_CMD_POOL_FAULT);
 		aipu_write32(partition->reg, CMD_POOL_STATUS_REG(partition->id),
 			     CLEAR_CMD_POOL_DONE);
-		status &= ~CLEAR_CMD_POOL_FAULT;
 	} else if (IS_DONE_IRQ(status)) {
 		aipu_write32(partition->reg, CMD_POOL_STATUS_REG(partition->id),
 			     CLEAR_CMD_POOL_DONE);
-	} else if (IS_ERROR_IRQ(status)) {
+	}
+	if (IS_ERROR_IRQ(status))
 		aipu_write32(partition->reg, CMD_POOL_STATUS_REG(partition->id),
 			     CLEAR_CMD_POOL_ERROR);
-	} else if (IS_EXCEPTION_IRQ(status)) {
+	if (IS_EXCEPTION_IRQ(status))
 		aipu_write32(partition->reg, CMD_POOL_STATUS_REG(partition->id),
 			     CLEAR_CMD_POOL_EXCEPTION);
-	}
 
-	if (!IS_TEC_IRQ(status) || IS_SIGNAL_IRQ(status)) {
-		aipu_job_manager_irq_upper_half(partition, GET_INTR_TYPE(status), &info);
-		if (IS_SIGNAL_IRQ(status)) {
-			WARN_ON(sig_num != 1);
-			aipu_write32(partition->reg, CMD_POOL_STATUS_REG(partition->id),
-				     CLEAR_CMD_POOL_SIGNAL);
-		}
-		aipu_irq_schedulework(partition->irq_obj);
+	if (!IS_TEC_IRQ(status) || is_signal || IS_ABNORMAL(status)) {
+		/* Releases manager->lock internally after atomic state/signal updates. */
+		aipu_job_manager_irq_upper_half_locked(partition, intr_type, &info, is_signal);
+		if (unlikely(is_signal && sig_num != 1))
+			dev_warn_ratelimited(partition->dev,
+					     "cmd pool #%u unexpected IRQ signal count %u\n",
+					     partition->id, sig_num);
+		aipu_irq_schedulework_part(partition->irq_obj, partition->id);
+	} else {
+		spin_unlock(&manager->lock);
 	}
 
 	return IRQ_HANDLED;
@@ -555,6 +753,7 @@ static struct aipu_operations zhouyi_v3_ops = {
 	.get_config = NULL,
 	.enable_interrupt = zhouyi_v3_enable_interrupt,
 	.disable_interrupt = zhouyi_v3_disable_interrupt,
+	.clear_stale_irq = zhouyi_v3_clear_stale_irq,
 	.trigger = zhouyi_v3_trigger,
 	.reserve = zhouyi_v3_reserve,
 	.is_idle = zhouyi_v3_is_idle,

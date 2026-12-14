@@ -33,11 +33,14 @@ struct aipu_irq_object {
 	struct work_struct work;
 	struct device *dev;
 	struct workqueue_struct *aipu_wq;
+	unsigned long pending_part_bmap;
 };
 
 struct aipu_irq_object *aipu_create_irq_object(struct device *dev, u32 irqnum, void *partition,
 					       char *description);
 void aipu_irq_schedulework(struct aipu_irq_object *irq_obj);
+void aipu_irq_schedulework_part(struct aipu_irq_object *irq_obj, u32 part_id);
+void aipu_irq_synchronize(struct aipu_irq_object *irq_obj);
 void aipu_irq_flush_workqueue(struct aipu_irq_object *irq_obj);
 void aipu_destroy_irq_object(struct aipu_irq_object *irq_obj);
 

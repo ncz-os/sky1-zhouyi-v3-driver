@@ -9,6 +9,7 @@
 #include <linux/miscdevice.h>
 #include <linux/types.h>
 #include <linux/workqueue.h>
+#include <linux/hrtimer.h>
 #include "armchina_aipu_soc.h"
 #include "aipu_irq.h"
 #include "aipu_io.h"
@@ -86,6 +87,13 @@ struct aipu_priv {
 	 * above.
 	 */
 	struct delayed_work job_deadline_work;
+	struct delayed_work recovery_work;
+	struct hrtimer pool_retain_timer;
+	struct work_struct pool_retain_work;
+	struct work_struct orphan_reap_work;
+	struct work_struct deferred_reclaim_work;
+	struct workqueue_struct *fence_wq;
+	atomic_t hw_powered;
 };
 
 int init_aipu_priv(struct aipu_priv *aipu, struct platform_device *p_dev,
@@ -98,4 +106,9 @@ int aipu_priv_query_capability(struct aipu_priv *aipu, struct aipu_cap *cap);
 int aipu_priv_io_rw(struct aipu_priv *aipu, struct aipu_io_req *io_req);
 int aipu_priv_check_status(struct aipu_priv *aipu);
 struct aipu_job_manager *get_job_manager(struct aipu_partition *partition);
+void armchina_aipu_orphan_fctx_release(struct aipu_priv *aipu, struct aipu_file_ctx *fctx);
+void armchina_aipu_deferred_reclaim_work(struct work_struct *work);
+void armchina_aipu_drain_deferred_reclaim(struct aipu_priv *aipu, bool force);
+void armchina_aipu_schedule_deferred_reclaim(struct aipu_priv *aipu);
+bool armchina_aipu_has_active_jobs(struct aipu_priv *aipu);
 #endif /* __AIPU_PRIV_H__ */

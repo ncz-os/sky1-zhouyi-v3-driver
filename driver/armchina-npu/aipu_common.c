@@ -4,6 +4,7 @@
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/of.h>
+#include <linux/pm_runtime.h>
 #include "aipu_common.h"
 #include "aipu_partition.h"
 #ifdef CONFIG_SKY1
@@ -19,104 +20,59 @@ ssize_t aipu_common_ext_register_sysfs_show(struct device *dev,
 					    struct device_attribute *attr,
 					    char *buf)
 {
-	int ret = 0;
+	int len = 0;
 	struct platform_device *p_dev = container_of(dev, struct platform_device, dev);
 	struct aipu_priv *aipu = platform_get_drvdata(p_dev);
-	struct aipu_partition *partition = aipu->partitions;
+	struct aipu_partition *partition;
+#ifdef CONFIG_SKY1
+	int pm_ret;
+#endif
 
-	if (unlikely(!partition))
-		return 0;
+	if (unlikely(!aipu || !aipu->is_init || !aipu->partitions || !aipu->reg.kern))
+		return -ENODEV;
+
+	partition = aipu->partitions;
 
 #ifdef CONFIG_SKY1
-       sky1_npu_pm_runtime_get_sync(aipu->dev);
+	pm_ret = pm_runtime_resume_and_get(aipu->dev);
+	if (pm_ret < 0)
+		return pm_ret;
 #endif
+
+	if (unlikely(!atomic_read_acquire(&aipu->hw_powered) || !aipu->reg.kern)) {
+		len = -ENODEV;
+		goto out_put;
+	}
 
 	/*
 	 * this chain used to snprintf into a 512-byte stack
 	 * buffer and strcat onto the page with no PAGE_SIZE accounting;
 	 * sysfs_emit_at owns the bound now.
 	 */
-	ret += sysfs_emit_at(buf, ret, "----------------------------------------------\n");
-	ret += sysfs_emit_at(buf, ret, "   AIPU External Register Values\n");
-	ret += sysfs_emit_at(buf, ret, "----------------------------------------------\n");
-	ret += sysfs_emit_at(buf, ret, "%-*s%-*s%-*s\n", 8, "Offset", 28, "Name", 10, "Value");
-	ret += sysfs_emit_at(buf, ret, "----------------------------------------------\n");
-	ret += partition->ops->sysfs_show(partition, buf, ret);
-	ret += sysfs_emit_at(buf, ret, "----------------------------------------------\n");
+	len += sysfs_emit_at(buf, len, "----------------------------------------------\n");
+	len += sysfs_emit_at(buf, len, "   AIPU External Register Values\n");
+	len += sysfs_emit_at(buf, len, "----------------------------------------------\n");
+	len += sysfs_emit_at(buf, len, "%-*s%-*s%-*s\n", 8, "Offset", 28, "Name", 10, "Value");
+	len += sysfs_emit_at(buf, len, "----------------------------------------------\n");
+	len += partition->ops->sysfs_show(partition, buf, len);
+	len += sysfs_emit_at(buf, len, "----------------------------------------------\n");
 
+out_put:
 #ifdef CONFIG_SKY1
-       sky1_npu_pm_runtime_put(aipu->dev);
+	sky1_npu_pm_runtime_put(aipu->dev);
 #endif
-	return ret;
+	return len;
 }
 
 ssize_t aipu_common_ext_register_sysfs_store(struct device *dev,
 					     struct device_attribute *attr,
 					     const char *buf, size_t count)
 {
-	struct platform_device *p_dev = container_of(dev, struct platform_device, dev);
-	struct aipu_priv *aipu = platform_get_drvdata(p_dev);
-	struct aipu_partition *partition = aipu->partitions;
-	int ret = count;
-	int value[2] = { 0 };
-	struct aipu_io_req io_req;
-
-	/* the show sibling guards this; store dereferenced NULL */
-	if (unlikely(!partition))
-		return count;
-
-#ifdef CONFIG_SKY1
-       sky1_npu_pm_runtime_get_sync(aipu->dev);
-#endif
-
 	/*
-	 * every exit below drops the runtime-PM reference through
-	 * out_put: the malformed-input branches used to return -EINVAL
-	 * directly, leaking a reference each until the NPU could never
-	 * runtime-suspend again -- a handful of typos and the cores stay
-	 * powered for the module's life.
+	 * Direct host-register writes bypass command-pool, interrupt, and
+	 * hardware-state invariants and are disabled in production builds.
 	 */
-	if (sscanf(buf, "%x %x", &value[0], &value[1]) != ADDR_VALUE) {
-		dev_info(dev, "echo \"addr_hex  value_hex\" > ext_registers\n");
-		ret = -EINVAL;
-		goto out_put;
-	}
-
-	/*
-	 * io_req is stack memory: partition_id and reg_type were
-	 * left uninitialized, and io_rw now refuses reg_type != AIPU_HOST_REG
-	 * -- garbage here would randomly reject root's writes.
-	 */
-	io_req.partition_id = 0;
-	io_req.reg_type = AIPU_HOST_REG;
-	io_req.rw = AIPU_IO_WRITE;
-	io_req.offset = value[0];
-	io_req.value = value[1];
-	dev_info(dev, "[SYSFS] write 0x%x into register offset 0x%x", value[1], value[0]);
-	if (io_req.offset % 4 != 0) {
-		dev_err(dev, "0x%x invalid address! 4 bytes alignment!\n", value[0]);
-		ret = -EINVAL;
-		goto out_put;
-	}
-	partition->ops->io_rw(partition, &io_req);
-
-out_put:
-#ifdef CONFIG_SKY1
-       sky1_npu_pm_runtime_put(aipu->dev);
-#endif
-
-	return ret;
-
-
-
-
-
-
-
-
-
-
-
+	return -EPERM;
 }
 
 struct device_attribute *aipu_common_create_attr(struct device *dev,

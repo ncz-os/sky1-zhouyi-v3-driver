@@ -3,6 +3,7 @@
 
 #include <linux/platform_device.h>
 #include <linux/delay.h>
+#include <linux/capability.h>
 #include "zhouyi.h"
 
 int zhouyi_read_status_reg(struct io_region *io)
@@ -34,14 +35,27 @@ int zhouyi_io_rw(struct io_region *io, struct aipu_io_req *io_req)
 		return -EINVAL;
 
 	/*
-	 * both arms report the outcome now: a rejected read used
-	 * to reach userspace as a successful read of the error code,
-	 * a rejected write (or an rw value that is neither) as plain success.
+	 * Register writes via REQ_IO are unconditionally rejected so userspace
+	 * cannot bypass scheduler, command-pool, or IRQ invariants.
 	 */
-	if (io_req->rw == AIPU_IO_READ)
-		return aipu_read32(io, io_req->offset, &io_req->value);
 	if (io_req->rw == AIPU_IO_WRITE)
-		return aipu_write32(io, io_req->offset, io_req->value);
+		return -EPERM;
+
+	if (io_req->rw == AIPU_IO_READ) {
+		switch (io_req->offset) {
+		case ZHOUYI_STAT_REG_OFFSET:
+		case ZHOUYI_ISA_VERSION_REG_OFFSET:
+		case ZHOUYI_TPC_FEATURE_REG_OFFSET:
+		case ZHOUYI_HWA_FEATURE_REG_OFFSET:
+		case ZHOUYI_REVISION_ID_REG_OFFSET:
+			break;
+		default:
+			if (!capable(CAP_SYS_ADMIN))
+				return -EPERM;
+			break;
+		}
+		return aipu_read32(io, io_req->offset, &io_req->value);
+	}
 
 	return -EINVAL;
 }

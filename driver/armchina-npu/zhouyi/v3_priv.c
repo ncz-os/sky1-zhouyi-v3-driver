@@ -47,6 +47,7 @@ static int init_aipu_partition(struct aipu_partition *partition, u32 *clusters, 
 			partition->clusters[cluster_cnt - 1].id = clusters[2 * iter];
 			aipu_read32(partition->reg, CLUSTER_CONFIG_REG(clusters[2 * iter]), &val);
 			partition->clusters[cluster_cnt - 1].core_cnt = GET_AIPU_CORE_NUM(val);
+			partition->clusters[cluster_cnt - 1].max_en_core_cnt = GET_AIPU_CORE_NUM(val);
 			atomic_set(&partition->clusters[cluster_cnt - 1].en_core_cnt,
 				   GET_AIPU_CORE_NUM(val));
 			partition->clusters[cluster_cnt - 1].tec_cnt = GET_TEC_NUM(val);
@@ -71,16 +72,6 @@ static int init_aipu_partition(struct aipu_partition *partition, u32 *clusters, 
 
 	partition->cluster_cnt = cluster_cnt;
 	partition->ops->initialize(partition);
-
-	/*
-	 * 0600, was 0644: the show handler dumps 23 live TSM/
-	 * command-pool registers and force-resumes the NPU's power domains
-	 * to do it -- not a read to hand any local account.
-	 */
-	if (IS_ERR(aipu_common_create_attr(partition->dev, &partition->reg_attr, "ext_registers",
-					   0600, aipu_common_ext_register_sysfs_show,
-					   aipu_common_ext_register_sysfs_store)))
-		dev_err(partition->dev, "[init_partition] init sysfs <ext_registers> failed");
 
 	partition->is_init = true;
 	return ret;
@@ -193,12 +184,20 @@ static struct aipu_partition *v3_create_partitions(struct aipu_priv *aipu,
 
 	/* check if clusters are all present after reg init */
 	for (iter = 0; iter < cluster_cnt; iter++) {
+		u32 hw_id = cluster_arr[2 * iter];
 		u32 cluster_cfg = 0;
 
-		aipu_read32(&aipu->reg, CLUSTER_CONFIG_REG(iter), &cluster_cfg);
+		if (hw_id >= MAX_CLUSTER_NUM) {
+			dev_err(&p_dev->dev,
+				"invalid AIPU cluster ID #%u (max %u)\n",
+				hw_id, MAX_CLUSTER_NUM - 1);
+			ret = -EINVAL;
+			goto err_unwind_reg_irq;
+		}
+		aipu_read32(&aipu->reg, CLUSTER_CONFIG_REG(hw_id), &cluster_cfg);
 		if (!IS_CLUSTER_PRESENT(cluster_cfg)) {
 			dev_err(&p_dev->dev,
-				"AIPU cluster #%d was not found but registered in dts\n", iter);
+				"AIPU cluster #%u was not found but registered in dts\n", hw_id);
 			ret = -EINVAL;
 			goto err_unwind_reg_irq;
 		}
@@ -226,18 +225,26 @@ static struct aipu_partition *v3_create_partitions(struct aipu_priv *aipu,
 	aipu->partitions = partitions;
 	aipu->partition_cnt = partition_cnt;
 	aipu->cluster_cnt = cluster_cnt;
+	atomic_set_release(&aipu->hw_powered, 1);
+
+	/*
+	 * Publish sysfs attributes ONLY after drvdata, partitions, and MMIO are
+	 * fully initialized so concurrent sysfs readers can never observe
+	 * partial driver state. Expose ext_registers read-only (0400, no store).
+	 */
+	aipu_mm_create_sysfs_attrs(&aipu->mm);
+	if (IS_ERR(aipu_common_create_attr(partitions[0].dev, &partitions[0].reg_attr,
+					   "ext_registers", 0400,
+					   aipu_common_ext_register_sysfs_show, NULL))) {
+		partitions[0].reg_attr = NULL;
+		dev_err(partitions[0].dev, "[init_partition] init sysfs <ext_registers> failed");
+	}
+
 	partitions[0].ops->print_hw_id_info(&partitions[0]);
 	goto finish;
 
 init_partition_fail:
-	/*
-	 * aipu->partition_cnt is still 0 here, so
-	 * v3_destroy_partitions() can never reach the ext_registers
-	 * attributes created for the partitions that did initialize --
-	 * their show handler would dereference the freed array below.
-	 * Sweep the whole array: reg_attr is NULL wherever creation
-	 * did not happen.
-	 */
+	aipu_mm_destroy_sysfs_attrs(&aipu->mm);
 	for (iter = 0; iter < partition_cnt; iter++)
 		aipu_common_destroy_attr(partitions[iter].dev, &partitions[iter].reg_attr);
 err_unwind_reg_irq:
@@ -260,6 +267,13 @@ static void v3_destroy_partitions(struct aipu_priv *aipu)
 	int i = 0;
 
 	if (aipu) {
+		/* Remove sysfs attributes before unmapping MMIO. */
+		aipu_mm_destroy_sysfs_attrs(&aipu->mm);
+		if (aipu->partitions) {
+			for (i = 0; i < aipu->partition_cnt; i++)
+				aipu_common_destroy_attr(aipu->partitions[i].dev,
+							 &aipu->partitions[i].reg_attr);
+		}
 		if (aipu->irq_obj)
 			aipu_destroy_irq_object(aipu->irq_obj);
 		aipu->irq_obj = NULL;
@@ -268,9 +282,6 @@ static void v3_destroy_partitions(struct aipu_priv *aipu)
 		aipu->reg.kern = NULL;
 		aipu->reg.phys = 0;
 		aipu->reg.size = 0;
-		for (i = 0; i < aipu->partition_cnt; i++)
-			aipu_common_destroy_attr(aipu->partitions[i].dev,
-						 &aipu->partitions[i].reg_attr);
 	}
 }
 
@@ -287,8 +298,10 @@ static int zhouyi_v3_read_cluster_status(struct aipu_priv *aipu, struct aipu_clu
 	if (unlikely(!status))
 		return -EINVAL;
 
-	if (unlikely(!aipu))
-		return -EINVAL;
+	if (unlikely(!aipu || !aipu->partitions || !aipu->reg.kern))
+		return -ENODEV;
+
+	memset(status, 0, sizeof(*status));
 
 	mutex_lock(&aipu->partitions[0].page_lock);
 	aipu_write32(&aipu->reg, DEBUG_PAGE_SELECTION_REG, SELECT_DEBUG_CORE(0, 0));
